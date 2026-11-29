@@ -21,6 +21,7 @@ enum class Dialog {
     Confirm,       // a yes-or-no question over the menu
     SaveGame,      // a name to save the game under (F12, or the menu's Save)
     ChatLine,      // a line of chat typed over the game (Enter), to everyone
+    Cheats,        // the cheats menu
 };
 
 // What a dialog asks of the game.
@@ -55,5 +56,7 @@ std::string SaveName();
 // The game has ended for this machine's player: the message, then the
 // achievements -- with "Play Again" in a game against the computer.
 void GameOver(bool won, bool single_player = true);
+// After the end-of-game message's delay, hands out Ended by itself.
+void Update();
 
 } // namespace GameDialogs

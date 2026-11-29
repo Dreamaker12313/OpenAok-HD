@@ -43,31 +43,38 @@ struct Options {
     // What the player's buildings are researching and training, shown at the
     // map's top left (UIRenderer::DrawQueueOverview).
     bool production_queue = true;
+    bool vsync = true;
+    int fps_limit = 120;   // 30, 60 or 120
+    int hud_revision = 0;  // 1: HUD-size defaults migrated to 100%
+    int layout_revision = 0;  // 1: default layout migrated to adaptive widescreen
     // The game's frame as wide as the screen, the interface reaching its
     // edges (rendering/HudLayout.h). Off, the frame is 4:3.
 #if OPENAOK_HANDHELD
-    bool widescreen = true;      // a phone's and a tablet's screen are far wider than 4:3
+    bool widescreen = true;
+    bool widescreen_overlay = false;
 #else
     bool widescreen = false;
+    bool widescreen_overlay = false;
 #endif
+    bool show_groups = true;
+    bool show_side_buttons = true;
+    bool lishu_font = false;
     // How big the interface is drawn, in percent of its base size, 100 to
     // 200: the top bar, the bottom panel
     // (with the map and the help), and the text over the world (chat, the
     // game's messages, scores and timers). A bar grows only as far as the
     // frame has room for it (rendering/UIRenderer's HudSpace).
-#if OPENAOK_HANDHELD
-    int top_bar_size = 150;      // a handheld's screen is small and far off
-    int panel_size = 125;
-    int text_size = 150;
-#else
     int top_bar_size = 100;
     int panel_size = 100;
     int text_size = 100;
-#endif
     // The multiplayer menu's connection type last chosen (0 TCP/IP, 1 the
     // local network), and the games last joined by address, newest first.
     int connection = 1;
     std::vector<RecentGame> recent_games;
+    // Keep new fields at the end so existing object layouts do not shift.
+    bool simulated_mouse = false;
+    int mouse_dpi = 500;
+    bool english_voices = false;
 };
 
 // The sizes the Options screens offer, in percent.

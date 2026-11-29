@@ -298,7 +298,7 @@ void Update(entt::registry& registry, const Physics::Grid& grid, int32_t dt_ms) 
         const Components::QueueItem front = queue.items[0];
 
         // "aegis": whatever a building makes is done at once.
-        const bool instant = Cheats::Aegis(registry, owner);
+        const bool instant = Cheats::FastProduction(registry, owner);
         if (front.tech) {
             queue.training = true;
             const int32_t needed_ms = instant ? 0 : DurationMs(registry, owner, front);

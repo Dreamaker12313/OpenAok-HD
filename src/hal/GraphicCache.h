@@ -133,7 +133,13 @@ public:
     // palette.
     static constexpr uint32_t kGamePalette = 50500;
     bool OpenInterface(const std::string& drs_path);
+    // Overlay loose SLP/BINA/WAV from enabled runtime mods onto the archives.
+    void ApplyLooseMods(const std::string& mods_dir);
+    // Re-cut terrain PNGs named by terrain_map.json into terrain.drs entries.
+    void ApplyTerrainTextures(const std::string& map_file);
     const GraphicAtlas* GetInterfaceAtlas(uint32_t slp_id, uint32_t palette_id = kGamePalette);
+    // HD icon sheets in graphics.drs, built with the interface palette.
+    const GraphicAtlas* GetHdIconAtlas(uint32_t slp_id);
     SDL_Texture* GetInterfacePlayerLayer(uint32_t slp_id, int player);
     // Convenience for the single-frame panel art.
     SDL_Texture* GetInterfaceTexture(uint32_t slp_id, uint32_t palette_id = kGamePalette);

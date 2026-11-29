@@ -778,6 +778,30 @@ void SetupFor(const File& file, Core::GameSetup& setup) {
         seat.colour = player.colour >= 0 && player.colour < kPlayers ? player.colour : -1;
         seat.starting_age = player.starting_age < 0 ? 0 : player.starting_age;
     }
+    // The scenario's own player seat is the one with the human flag. Some
+    // campaigns (notably the HD expansions) leave every flag clear, so fall
+    // back to the active seat that owns the most starting units. Fixing this
+    // to player 1 left the player selecting units they did not own.
+    int human_seat = 0;
+    for (int p = 1; p <= kPlayers; ++p) {
+        if (file.players[p].active && file.players[p].human) { human_seat = p; break; }
+    }
+    if (human_seat == 0) {
+        size_t best = 0;
+        for (int p = 1; p <= kPlayers; ++p) {
+            if (!file.players[p].active) continue;
+            if (file.players[p].units.size() > best) {
+                best = file.players[p].units.size();
+                human_seat = p;
+            }
+        }
+    }
+    if (human_seat == 0) human_seat = 1;
+    Core::SetLocalPlayer(static_cast<Core::PlayerId>(human_seat));
+    for (int p = 1; p <= kPlayers; ++p) {
+        if (setup.players[p].active) setup.players[p].computer = (p != human_seat);
+    }
+
     setup.starting_age = 0;
     setup.resources = Core::StartingResources::Standard;
     switch (file.victory.mode) {

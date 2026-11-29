@@ -88,11 +88,12 @@ def gatherer_shares(text):
     return shares
 
 
-def fishing(text):
-    """The fishing fleet: the maps on which file 60010 loads "petersen fishboat"
-    (file 60004), the smallest body of water a dock goes on, and the fishing
+def fishing(text, constants):
+    """The fishing fleet: the maps on which the map-loads file loads "petersen
+    fishboat", the smallest body of water a dock goes on, and the fishing
     ships to keep per population cap ([five-percent-pop, ten-percent-pop]:
-    Dark Age, later ages)."""
+    Dark Age, later ages). The Conquerors keep the population constants in
+    another file."""
     body = strip_comments(text)
     maps = []
     for m in re.finditer(r'#load-if-defined\s+([A-Z-]+)-MAP\s*\n(.*?)#end-if', body, flags=re.S):
@@ -100,7 +101,7 @@ def fishing(text):
             maps.append(m.group(1).replace('-', ''))
     size = re.search(r'sn-minimum-water-body-size-for-dock\s+(\d+)', body)
     ships = {}
-    blocks = re.split(r'#load-if-defined\s+POPULATION-CAP-(\d+)', body)
+    blocks = re.split(r'#load-if-defined\s+POPULATION-CAP-(\d+)', strip_comments(constants))
     for i in range(1, len(blocks) - 1, 2):
         part = blocks[i + 1].split('#load-if-defined POPULATION-CAP')[0]
         five = re.search(r'\(defconst\s+five-percent-pop\s+(\d+)\)', part)
@@ -112,12 +113,24 @@ def fishing(text):
             'fishing_ships': ships}
 
 
+def find_file(files, *needles):
+    """The first AI file holding every one of `needles`."""
+    for file_id in sorted(files):
+        text = files[file_id]
+        if all(needle in text for needle in needles):
+            return text
+    return ''
+
+
 def main():
     files = read_files()
+    constants = find_file(files, '(defconst civ-dark', 'POPULATION-CAP-25') or files[CONSTANTS_FILE]
+    gatherers = find_file(files, 'resource-needed', 'sn-wood-gatherer-percentage') or files[GATHERERS_FILE]
+    fishing_text = find_file(files, 'sn-minimum-water-body-size-for-dock') or constants
     out = {
-        'villagers': villager_targets(files[CONSTANTS_FILE]),
-        'gatherers': gatherer_shares(files[GATHERERS_FILE]),
-        'fishing': fishing(files[CONSTANTS_FILE]),
+        'villagers': villager_targets(constants),
+        'gatherers': gatherer_shares(gatherers),
+        'fishing': fishing(fishing_text, constants),
     }
     with open(OUT, 'w', encoding='utf-8', newline='\n') as fh:
         json.dump(out, fh, indent=1, sort_keys=True)

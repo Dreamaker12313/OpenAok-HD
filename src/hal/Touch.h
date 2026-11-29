@@ -38,6 +38,40 @@ void TakeZoom(float& factor, float& x, float& y);
 // Set once a frame by the game: whether the next touch aims.
 void SetAiming(bool aiming);
 
+// Where the minimap's well is on screen, in window pixels. A long press there
+// is an order, not a view jump.
+void SetMinimapRect(int x, int y, int w, int h);
+
+// The world's tap button: right for orders, left for selecting. The interface
+// bands always take a left click.
+void SetHudBands(int top, int panel);
+void SetUiOnly(bool ui_only);
+void SetUiButtonRect(int x, int y, int w, int h);
+void SetShiftButtonRect(int x, int y, int w, int h);
+bool ShiftHeld();
+void ToggleShift();
+void ReleaseButtons();
+void UseLeftButton();
+void UseRightButton();
+void SetAttackMoveMode(bool on);
+void SetSimulatedMouse(bool on);
+// The touchpad cursor when simulated mouse mode owns it.
+bool SimulatedCursor(float& x, float& y);
+bool SimulatedMouseActive();
+void SetGroupButtonRect(int index, int x, int y, int w, int h);
+// The open map strip between the bottom-bar blocks, above the groups.
+void SetWorldGapRect(int x, int y, int w, int h);
+bool InWorldGap(float x, float y);
+// Forgets every finger, mode and cached part rect; the next screen starts
+// with a clean slate.
+void Reset();
+Uint8 WorldButton();
+void ToggleWorldButton();
+
+// A world tap the touch controls decided on: the game turns it into an order
+// without going through SDL's mouse layer.
+bool TakeWorldTap(float& x, float& y, bool& right);
+
 // Whether the pointer is a mouse's: one is plugged in, as the system tells it
 // (Android), or a controller's stick moved the pointer last (hal/Pointer); a
 // machine without the controls is taken to have one. Edge scrolling needs

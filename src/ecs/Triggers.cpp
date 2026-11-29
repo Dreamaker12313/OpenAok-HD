@@ -54,6 +54,7 @@ bool ConditionSupported(int type) {
     case CT::OwnFewerObjects:
     case CT::ObjectsInArea:
     case CT::DestroyObject:
+    case CT::CaptureObject:
     case CT::AccumulateAttribute:
     case CT::ResearchTechnology:
     case CT::Timer:
@@ -215,6 +216,12 @@ bool Holds(const entt::registry& registry, const State& state, const Run& run,
     case CT::ObjectsInArea:
         return Seat(c.player) && c.area.Set() &&
                CountOwned(registry, c.player, c.object, c.group, c.kind, &c.area) >= std::max(c.amount, 0);
+    case CT::CaptureObject: {
+        // The named object has changed hands to the condition's player.
+        const entt::entity e = Named(registry, state, c.unit);
+        return Seat(c.player) && Present(registry, e) &&
+               OwnerOf(registry, e) == static_cast<Core::PlayerId>(c.player);
+    }
     case CT::DestroyObject: {
         // A unit the file never placed was never there to destroy.
         const Placed* p = FindPlaced(state, c.unit);

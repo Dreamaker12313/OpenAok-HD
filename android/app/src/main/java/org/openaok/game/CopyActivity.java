@@ -14,6 +14,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -39,8 +40,7 @@ import java.util.zip.CRC32;
  * own storage, checking every file against the folder's manifest.txt (its
  * CRC-32, size and path), then starts the game. Data of another version than
  * this build plays from (BuildConfig.DATA_VERSION, the folder's version.txt)
- * is asked for again. A folder chosen replaces the whole of the copy before
- * it, so one made without sound or movies frees the space they took.
+ * is asked for again.
  */
 public class CopyActivity extends Activity {
     private static final int kChooseFolder = 1;
@@ -53,26 +53,22 @@ public class CopyActivity extends Activity {
     private ProgressBar bar;
     private Button choose;
     private Button play;
+    private Button mods;
 
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         final int installed = installedVersion();
-        if (installed == BuildConfig.DATA_VERSION) {
-            play();
-            return;
-        }
         build();
-        if (installed > 0) {
-            show("This version of OpenAoK plays from newer game data than the copy on this phone. "
-                + "Make the OpenAoK-data folder again with this release's source code, copy it to "
-                + "the phone and choose it.", true);
+        if (installed == BuildConfig.DATA_VERSION) {
+            // Thor AoK's start screen: play, or choose a new data folder.
+            play.setText(getString(R.string.play));
+            show(getString(R.string.launch_ready), true);
+        } else if (installed > 0) {
+            show(getString(R.string.launch_newer), true);
         } else {
-            show("OpenAoK needs the game's data, made from your own Age of Empires II CD on a "
-                + "computer. With the CD copied into original_game_1999/ in OpenAoK's source code, "
-                + "run python3 android/package.py there, copy the OpenAoK-data folder it makes to "
-                + "this phone, then choose that folder. The README has the steps.", false);
+            show(getString(R.string.launch_need), false);
         }
     }
 
@@ -96,36 +92,116 @@ public class CopyActivity extends Activity {
     private void build() {
         layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setGravity(Gravity.CENTER);
-        layout.setBackgroundColor(Color.BLACK);
-        layout.setPadding(96, 0, 96, 0);
+        layout.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        layout.setBackgroundColor(Color.TRANSPARENT);
+        layout.setPadding(120, 0, 120, 0);
+        TextView title = new TextView(this);
+        title.setText("OpenAokHD");
+        title.setTextColor(Color.rgb(232, 176, 74));
+        title.setTextSize(54);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.START);
+        title.setPadding(0, 0, 0, 28);
         status = new TextView(this);
         status.setTextColor(Color.rgb(230, 200, 120));
         status.setTextSize(18);
-        status.setGravity(Gravity.CENTER);
+        status.setGravity(Gravity.START);
+        status.setMaxWidth(900);
         bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(1000);
         bar.setVisibility(View.GONE);
-        choose = new Button(this);
-        choose.setText("Choose folder");
+        play = menuButton(getString(R.string.play));
+        play.setOnClickListener(v -> play());
+        mods = menuButton("MOD管理器");
+        mods.setOnClickListener(v -> pickMods());
+        choose = menuButton(getString(R.string.choose_folder));
         choose.setOnClickListener(v -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
             startActivityForResult(pick, kChooseFolder);
         });
-        play = new Button(this);
-        play.setText("Play anyway");
-        play.setOnClickListener(v -> play());
+        layout.addView(title);
         layout.addView(status);
         layout.addView(bar, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setGravity(Gravity.CENTER);
-        buttons.addView(choose);
-        buttons.addView(play);
-        layout.addView(buttons);
+        layout.addView(play, menuParams());
+        layout.addView(mods, menuParams());
+        layout.addView(choose, menuParams());
         setContentView(layout);
         layout.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
             | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+    }
+
+    private Button menuButton(String text) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setAllCaps(false);
+        button.setTextSize(22);
+        button.setTextColor(Color.rgb(235, 220, 190));
+        button.setBackgroundColor(Color.argb(180, 25, 20, 15));
+        button.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        button.setPadding(48, 0, 48, 0);
+        return button;
+    }
+
+    private LinearLayout.LayoutParams menuParams() {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(560, 110);
+        p.setMargins(0, 10, 0, 0);
+        return p;
+    }
+
+    private void pickMods() {
+        Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        startActivityForResult(pick, 2);
+    }
+
+    private void importMods(Uri tree) {
+        new Thread(() -> {
+            try {
+                File modsRoot = new File(game(), "mods");
+                modsRoot.mkdirs();
+                String root = DocumentsContract.getTreeDocumentId(tree);
+                Map<String, Entry> top = children(tree, root);
+                List<String> names = new ArrayList<>();
+                if (top.containsKey("mod.json")) {
+                    String name = "imported_" + System.currentTimeMillis();
+                    File target = new File(modsRoot, name);
+                    target.mkdirs();
+                    Map<String, String> files = new HashMap<>();
+                    walk(tree, root, "", files);
+                    copyFiles(tree, files, target);
+                    names.add(name);
+                } else {
+                    for (Map.Entry<String, Entry> item : top.entrySet()) {
+                        if (!item.getValue().folder) continue;
+                        File target = new File(modsRoot, item.getKey());
+                        target.mkdirs();
+                        Map<String, String> files = new HashMap<>();
+                        walk(tree, item.getValue().id, "", files);
+                        copyFiles(tree, files, target);
+                        names.add(item.getKey());
+                    }
+                }
+                runOnUiThread(() -> Toast.makeText(this,
+                    "已导入 MOD：" + android.text.TextUtils.join(", ", names), Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "导入 MOD 失败：" + e.getMessage(),
+                    Toast.LENGTH_LONG).show());
+            }
+        }).start();
+    }
+
+    private void copyFiles(Uri tree, Map<String, String> files, File target) throws IOException {
+        byte[] buffer = new byte[1 << 20];
+        for (Map.Entry<String, String> file : files.entrySet()) {
+            File out = new File(target, file.getKey());
+            File parent = out.getParentFile();
+            if (parent != null) parent.mkdirs();
+            try (InputStream in = open(tree, file.getValue());
+                 OutputStream os = new FileOutputStream(out)) {
+                int n;
+                while ((n = in.read(buffer)) > 0) os.write(buffer, 0, n);
+            }
+        }
     }
 
     // The words, and the buttons beneath them; `playable` offers to play with
@@ -135,18 +211,23 @@ public class CopyActivity extends Activity {
         bar.setVisibility(View.GONE);
         choose.setVisibility(View.VISIBLE);
         play.setVisibility(playable ? View.VISIBLE : View.GONE);
+        mods.setEnabled(installedVersion() > 0);
     }
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == 2) {
+            if (result == RESULT_OK && data != null && data.getData() != null) importMods(data.getData());
+            return;
+        }
         if (request != kChooseFolder || result != RESULT_OK || data == null || data.getData() == null) return;
         final Uri tree = data.getData();
         choose.setVisibility(View.GONE);
         play.setVisibility(View.GONE);
         bar.setVisibility(View.VISIBLE);
         bar.setProgress(0);
-        status.setText("Reading the folder...");
+        status.setText(getString(R.string.reading));
         new Thread(() -> {
             try {
                 install(tree);
@@ -249,13 +330,6 @@ public class CopyActivity extends Activity {
 
         File game = game();
         marker().delete();
-        // The old copy, all but the folder the game runs in.
-        File[] old = game.listFiles();
-        if (old != null) {
-            for (File item : old) {
-                if (!item.getName().equals("build")) remove(item);
-            }
-        }
         new File(game, "build").mkdirs();
         byte[] buffer = new byte[1 << 20];
         long done = 0;
@@ -266,6 +340,10 @@ public class CopyActivity extends Activity {
             File out = new File(game, item[2]);
             File parent = out.getParentFile();
             if (parent != null) parent.mkdirs();
+            // Incremental import: an existing file of the manifest's size is
+            // already what this version needs; rewrite only the missing or
+            // size-changed files.
+            if (out.exists() && out.length() == Long.parseLong(item[1])) continue;
             CRC32 crc = new CRC32();
             long size = 0;
             try (InputStream in = open(tree, id); OutputStream os = new FileOutputStream(out)) {
@@ -281,7 +359,7 @@ public class CopyActivity extends Activity {
                         final long mb = done >> 20, all = total >> 20;
                         runOnUiThread(() -> {
                             bar.setProgress(permille);
-                            status.setText("Copying the game data...  " + mb + " / " + all + " MB");
+                            status.setText(getString(R.string.copying, mb, all));
                         });
                     }
                 }
@@ -293,15 +371,6 @@ public class CopyActivity extends Activity {
         try (FileWriter w = new FileWriter(marker())) {
             w.write(Integer.toString(BuildConfig.DATA_VERSION));
         }
-    }
-
-    // A file, or a folder and all it holds.
-    private static void remove(File file) {
-        File[] inside = file.listFiles();
-        if (inside != null) {
-            for (File item : inside) remove(item);
-        }
-        file.delete();
     }
 
     private void play() {

@@ -104,8 +104,8 @@ constexpr HudLayout kLayouts[] = {
      {3, 362, 422, 90}},
     // 1024x768.
     {1024, 768, 51121, 25, 593,
-     {75, 152, 229, 306, 383}, 5, 5, 384, 722,
-     {{721, 4}, {781, 4}, {841, 4}, {901, 4}, {960, 4}}, {86, 4},
+     {75, 152, 229, 306, 383}, 3, 2, 744, 944,
+     {{951, 4}, {1011, 4}, {1071, 4}, {1131, 4}, {1190, 4}}, {86, 2},
      {37, 624}, 41, 41,
      {301, 621}, {303, 639}, {344, 673}, {301, 688}, {343, 691}, 20,
      {436, 650}, 20,
@@ -128,6 +128,18 @@ constexpr HudLayout kLayouts[] = {
      {{887, 829}, {886, 956}, {1148, 826}, {1187, 826}, {1210, 856}, {1211, 946},
       {1145, 979}, {1186, 975}},
      {5, 650, 675, 153}},
+    // 1280x720: 1024's panel proportions, carried to the HD widescreen frame.
+    {1280, 720, 51121, 26, 560,
+     {75, 152, 229, 306, 383}, 3, 2, 744, 944,
+     {{951, 4}, {1011, 4}, {1071, 4}, {1131, 4}, {1190, 4}}, {86, 2},
+     {1085, 570}, 64, 50,
+     {420, 568}, {422, 584}, {470, 612}, {420, 638}, {466, 640}, 20,
+     {570, 600}, 20,
+     {420, 568, 300, 145},
+     {12, 600, 350, 108}, 50788,
+     {{16, 610}, {46, 610}, {366, 600}, {366, 626}, {366, 652}, {16, 700},
+      {50, 700}, {84, 700}},
+     {5, 480, 600, 80}},
 };
 
 // The frame being drawn, as the renderer last set it. At the three 4:3 sizes
@@ -144,33 +156,43 @@ inline Frame& CurrentFrame() {
 }
 inline void SetFrame(int w, int h) { CurrentFrame() = {w, h}; }
 
-// The 4:3 table for a frame `height` rows tall.
-inline const HudLayout& LayoutForHeight(int height) {
-    if (height <= 600) return kLayouts[0];
-    if (height <= 768) return kLayouts[1];
-    return kLayouts[2];
-}
-
-// Where the interface art is cut to carry it out to a wider frame's edges:
-// the top bar in the plain stretch beside the age, the panel between the
-// parchment and the mini-map's frame. What lies left of the cut stays at the
-// left edge, what lies right of it goes to the right edge, and the art's own
-// plain stretch -- the band beside the age, the carving behind the command
-// grid -- is repeated across the gap.
 inline int BarCut(const HudLayout& base) { return base.age_right - 60; }
 inline int PanelCut(const HudLayout& base) { return base.selection.x + base.selection.w + 2; }
 inline SDL_Rect BarBand(const HudLayout& base) { return {BarCut(base), 0, 50, base.top_bar_h}; }
 inline SDL_Rect PanelBand(const HudLayout& base) {
     return {base.grid.x + 60, base.panel_top, 40, base.height - base.panel_top};
 }
-// The row between the bar's art and the panel's, in the transparent middle:
-// what is above it is the top bar's, what is below it the panel's.
 inline int HudSplit(const HudLayout& base) { return (base.top_bar_h + base.panel_top) / 2; }
 
-// `base` carried out to a frame `width` wide: the readout, the command grid,
-// the parchment and the help stay at the left edge; the bar's buttons, the
-// right end of the age's box, and the mini-map with its buttons go to the
-// right edge.
+inline HudLayout ScaledLayout(const HudLayout& b, float sx, float sy) {
+    auto X = [sx](int v) { return static_cast<int>(std::lround(v * sx)); };
+    auto Y = [sy](int v) { return static_cast<int>(std::lround(v * sy)); };
+    HudLayout l = b;
+    l.width = X(b.width); l.height = Y(b.height);
+    l.top_bar_h = Y(b.top_bar_h); l.panel_top = Y(b.panel_top);
+    for (int i = 0; i < 5; ++i) {
+        l.resource_right[i] = X(b.resource_right[i]);
+        l.bar_button[i] = {X(b.bar_button[i].x), Y(b.bar_button[i].y)};
+    }
+    l.text_y = Y(b.text_y); l.age_y = Y(b.age_y);
+    l.age_left = X(b.age_left); l.age_right = X(b.age_right);
+    l.food_icon = {X(b.food_icon.x), Y(b.food_icon.y)};
+    l.grid = {X(b.grid.x), Y(b.grid.y)};
+    l.pitch_x = X(b.pitch_x); l.pitch_y = Y(b.pitch_y);
+    l.name = {X(b.name.x), Y(b.name.y)};
+    l.portrait = {X(b.portrait.x), Y(b.portrait.y)};
+    l.hp_text = {X(b.hp_text.x), Y(b.hp_text.y)};
+    l.stat_icon = {X(b.stat_icon.x), Y(b.stat_icon.y)};
+    l.stat_text = {X(b.stat_text.x), Y(b.stat_text.y)};
+    l.stat_pitch = Y(b.stat_pitch);
+    l.civ = {X(b.civ.x), Y(b.civ.y)}; l.civ_pitch = Y(b.civ_pitch);
+    auto R = [&](const SDL_Rect& r) { return SDL_Rect{X(r.x), Y(r.y), X(r.w), Y(r.h)}; };
+    l.selection = R(b.selection); l.minimap = R(b.minimap);
+    for (SDL_Point& p : l.minimap_button) p = {X(p.x), Y(p.y)};
+    l.help = R(b.help);
+    return l;
+}
+
 inline HudLayout Edged(const HudLayout& base, int width) {
     HudLayout l = base;
     const int dx = std::max(0, width - base.width);
@@ -182,38 +204,60 @@ inline HudLayout Edged(const HudLayout& base, int width) {
     return l;
 }
 
-// The table for a frame of this width and the last set height: the 4:3
-// table for its own width, carried out to the edges (Edged) for any other.
-// With no frame set yet, the 4:3 size nearest the width.
+inline const HudLayout& LayoutForHeight(int height) {
+    if (height <= 900) return kLayouts[3];
+    static HudLayout scaled[4]; static int heights[4] = {0};
+    for (int i = 0; i < 4; ++i) if (heights[i] == height) return scaled[i];
+    int slot = 0; for (int i = 0; i < 4; ++i) if (heights[i] == 0) { slot = i; break; }
+    heights[slot] = height;
+    scaled[slot] = ScaledLayout(kLayouts[3], 1.0f, height / 864.0f);
+    scaled[slot].height = height;
+    return scaled[slot];
+}
+
 inline const HudLayout& LayoutFor(int width) {
     const Frame& f = CurrentFrame();
-    if (f.h <= 0) {
-        if (width <= 800) return kLayouts[0];
-        if (width <= 1024) return kLayouts[1];
-        return kLayouts[2];
-    }
-    const HudLayout& base = LayoutForHeight(f.h);
-    if (width == base.width) return base;
-    // A frame and its interface's parts (UIRenderer's HudSpace) ask for three
-    // widths at most a frame; each is worked out once, and kept for a good
-    // while after, so a layout handed out this frame is never written over
-    // in it -- not even the frame the Options change a part's size.
-    struct Cached {
-        int width = -1;
-        int height = -1;
-        HudLayout layout{};
-    };
+    const int h = f.h > 0 ? f.h : 720;
+    struct Cached { int width = -1; int height = -1; HudLayout layout{}; };
     constexpr int kKept = 12;
-    static Cached cache[kKept];
-    static int next = 0;
-    for (const Cached& c : cache) {
-        if (c.width == width && c.height == f.h) return c.layout;
+    static Cached cache[kKept]; static int next = 0;
+    for (const Cached& c : cache) if (c.width == width && c.height == h) return c.layout;
+    Cached& slot = cache[next]; next = (next + 1) % kKept;
+    slot.width = width; slot.height = h;
+    if (h <= 900) {
+        slot.layout = Edged(kLayouts[3], width);
+        const int before = slot.layout.panel_top;
+        slot.layout.panel_top += std::max(0, static_cast<int>(std::lround(0.058 * h)));
+        const int dy = slot.layout.panel_top - before;
+        slot.layout.selection.y += dy;
+        slot.layout.portrait.y += dy;
+        slot.layout.hp_text.y += dy;
+        slot.layout.name.y += dy;
+        slot.layout.stat_icon.y += dy;
+        slot.layout.stat_text.y += dy;
+        slot.layout.civ.y += dy;
+        const int cell = std::max(32, (h - slot.layout.panel_top) / 3);
+        slot.layout.grid.x = width - cell * 5 -
+                             std::max(4, static_cast<int>(std::lround(12 * h / 864.0f)));
+    } else {
+        const float sy = static_cast<float>(h) / 864.0f;
+        slot.layout = Edged(ScaledLayout(kLayouts[3], sy, sy), width);
+        slot.layout.height = h;
+        const int before = slot.layout.panel_top;
+        slot.layout.panel_top += std::max(0, static_cast<int>(std::lround(0.058 * h)));
+        const int dy = slot.layout.panel_top - before;
+        slot.layout.selection.y += dy;
+        slot.layout.portrait.y += dy;
+        slot.layout.hp_text.y += dy;
+        slot.layout.name.y += dy;
+        slot.layout.stat_icon.y += dy;
+        slot.layout.stat_text.y += dy;
+        slot.layout.civ.y += dy;
+        // The command grid is five square cells wide and as tall as the
+        // panel: size it from the panel height, then pin it right.
+        const int cell = std::max(32, (h - slot.layout.panel_top) / 3);
+        slot.layout.grid.x = width - cell * 5 - std::max(4, static_cast<int>(std::lround(12 * sy)));
     }
-    Cached& slot = cache[next];
-    next = (next + 1) % kKept;
-    slot.width = width;
-    slot.height = f.h;
-    slot.layout = Edged(base, width);
     return slot.layout;
 }
 

@@ -64,6 +64,11 @@ struct State {
     int wonder_id = -1;
     int relic_id = -1;
     int king_id = -1;
+    // King of the Hill: the monument's unit, who holds the ground beside it,
+    // and the time left on their hold.
+    int hill_id = -1;
+    Core::PlayerId hill_holder = 0;
+    int32_t hill_ms = 0;
 };
 
 void Setup(entt::registry& registry, const Core::GameSetup& setup);

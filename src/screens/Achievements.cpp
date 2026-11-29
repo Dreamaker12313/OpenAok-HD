@@ -490,7 +490,15 @@ std::string HelpAt(const Theme& t, const State& s, int x, int y) {
 
 void Draw(SDL_Renderer* r, ECS::Simulation& sim, int w, int h, const State& s, int mx, int my,
           bool held) {
-    const Theme& t = ThemeFor(w, h);
+    constexpr int lw = 800, lh = 600;
+    const float sx = static_cast<float>(w) / lw;
+    const float sy = static_cast<float>(h) / lh;
+    const SDL_Rect viewport{0, 0, w, h};
+    SDL_RenderSetViewport(r, &viewport);
+    SDL_RenderSetScale(r, sx, sy);
+    mx = static_cast<int>((mx) / sx);
+    my = static_cast<int>((my) / sy);
+    const Theme& t = ThemeFor(lw, lh);
     const auto& registry = sim.GetRegistry();
     // The .sin's background colour round its art, centred (its position 2).
     const auto& palette = HAL::GraphicCache::Get().InterfacePalette(t.style.palette);
@@ -501,7 +509,9 @@ void Draw(SDL_Renderer* r, ECS::Simulation& sim, int w, int h, const State& s, i
         SDL_SetRenderDrawColor(r, 0, 0, 0, 255);
     }
     SDL_RenderClear(r);
-    Screens::DrawBackground(r, t);
+    // The HD screen art carries a dark surround and a noisy bottom edge;
+    // crop it by drawing slightly larger than the frame.
+    Screens::DrawBackgroundIn(r, t, SDL_Rect{-34, -34, 868, 668});
 
     const int page = std::clamp(s.page, static_cast<int>(kScore), static_cast<int>(kTimeline));
     const Ink plain{Snap(t, kWhite), Snap(t, kBlack)};
@@ -607,10 +617,17 @@ void Draw(SDL_Renderer* r, ECS::Simulation& sim, int w, int h, const State& s, i
     };
     button(kExitButton, ExitLabel(s), s.pressed_exit);
     if (HasAgain(s)) button(kAgainButton, 9946, s.pressed_again);
+    SDL_RenderSetScale(r, 1.0f, 1.0f);
+    SDL_RenderSetViewport(r, nullptr);
 }
 
 Exit Mouse(State& s, int w, int h, int x, int y, bool down) {
-    const Theme& t = ThemeFor(w, h);
+    constexpr int lw = 800, lh = 600;
+    const float sx = static_cast<float>(w) / lw;
+    const float sy = static_cast<float>(h) / lh;
+    x = static_cast<int>(x / sx);
+    y = static_cast<int>(y / sy);
+    const Theme& t = ThemeFor(lw, lh);
     if (down) {
         // A tab turns the page as the button goes down.
         if (const int tab = TabUnder(t, x, y)) {

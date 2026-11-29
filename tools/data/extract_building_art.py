@@ -7,7 +7,7 @@ name instead:
     <UNIT><age><part><arch>
 
 `NN` is the building's body, `N0` its shadow, `D1`-`D3` its damage stages, and
-`<arch>` is the architecture set -- `E`, `F`, `M`, `W`, or absent for a building
+`<arch>` is the architecture set -- `E`, `F`, `M`, `W`, `X`, or absent for a building
 that looks the same for everyone. A `G` sits between the part and the set, and
 the age digit is absent on units whose own name already carries one. A
 civilisation's set is the letter its own unit table names for the Lumber Camp
@@ -40,7 +40,7 @@ ARCHIVES = ('graphics.drs', 'interfac.drs', 'terrain.drs')
 # which architecture set. The age is optional because a unit called "MILL2"
 # already carries its own; the trailing `G` is likewise not always there.
 GRAPHIC_NAME = re.compile(r'^(?P<stem>[A-Z_]+)(?P<age>\d?)'
-                          r'(?P<part>NN|N0|D1|D2|D3)G?(?P<arch>[EFMW]?)$')
+                          r'(?P<part>NN|N0|D1|D2|D3)G?(?P<arch>[EFMWX]?)$')
 
 PART_BODY = 'NN'
 PART_SHADOW = 'N0'
@@ -81,7 +81,7 @@ def main():
         for civ_id, buildings in dat['civ_buildings'].items():
             graphic_id = buildings.get(probe)
             name = graphics.get(str(graphic_id), {}).get('name', '')
-            civ_arch[civ_id] = name[-1] if name and name[-1] in 'EFMW' else ''
+            civ_arch[civ_id] = name[-1] if name and name[-1] in 'EFMWX' else ''
 
     # Everything the graphic table offers, indexed by what it is.
     catalogue = {}

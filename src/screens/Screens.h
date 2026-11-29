@@ -36,11 +36,16 @@ enum class Id {
     CustomCampaigns,  // Custom Campaign: a campaign of the player's and its scenario
     CampaignEditor,   // the Map Editor's Campaign Editor
     SavedGames,
+    DlcCampaign,      // a HD expansion campaign's map
 };
 
 // The screen size every menu is drawn at.
 constexpr int kMenuWidth = 800;
 constexpr int kMenuHeight = 600;
+constexpr int kRenderWidth = 1366;
+constexpr int kRenderHeight = 768;
+constexpr float kUiScaleX = static_cast<float>(kRenderWidth) / kMenuWidth;
+constexpr float kUiScaleY = static_cast<float>(kRenderHeight) / kMenuHeight;
 
 // What the screens ask the application to do.
 struct Request {
@@ -57,6 +62,7 @@ struct Request {
         Begin,         // the scenario's instructions or aftermath read: go on
         CreateScenario,  // the scenario editor, on a new scenario
         EditScenario,    // the scenario editor, choosing one to open
+        PlayIntro,       // play the .MM show at `path`, then stay here
     };
     Kind kind = Kind::None;
     Core::GameSetup setup;
@@ -110,6 +116,7 @@ void OpenSavedGames();
 // William Wallace). From the main menu's Learn to Play its way back is the
 // main menu; from the Campaigns screen, the Campaigns screen.
 void OpenCampaignMap(int number, bool from_main_menu);
+void OpenDlcMap();
 
 // The scenario's instructions, before its game: the Mission Dialog. The
 // file must outlive the screen.

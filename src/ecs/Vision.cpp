@@ -8,6 +8,7 @@
 #include "ecs/Events.h"
 #include "ecs/Flares.h"
 #include "ecs/Players.h"
+#include "ecs/Animals.h"
 #include "ecs/components/Building.h"
 #include "ecs/components/Doppelganger.h"
 #include "ecs/components/Health.h"
@@ -220,8 +221,13 @@ void Update(entt::registry& registry) {
         if (player == Core::PLAYER_GAIA || player >= 16) continue;
         const auto& at = seers.get<const Components::Transform>(e).position;
         const auto& sight = seers.get<const Components::Sight>(e);
+        // A player's or computer's tamed herdable sees for its owner. The
+        // dat gives sheep only a couple of tiles; a tamed one is a scout as
+        // far as the fog is concerned.
+        const int sight_radius = (Animals::Herdable(registry, e) || Animals::Prey(registry, e))
+            ? std::max(sight.radius, 4) : sight.radius;
         const bool identified = identities.contains(e);
-        const Map::Seer seer{entt::to_integral(e), Physics::TileOf(at.x), Physics::TileOf(at.y), sight.radius,
+        const Map::Seer seer{entt::to_integral(e), Physics::TileOf(at.x), Physics::TileOf(at.y), sight_radius,
                              Bit(player), identified ? identities.get(e).unit_id : -1,
                              sight.footprint && identified && buildings.contains(e)};
         const size_t index = static_cast<size_t>(entt::to_entity(e));

@@ -6,6 +6,7 @@
 #include "ecs/Events.h"
 #include "ecs/Fog.h"
 #include "ecs/Mortality.h"
+#include "ecs/Players.h"
 #include "ecs/components/Building.h"
 #include "ecs/components/Identity.h"
 #include "ecs/components/Mortal.h"
@@ -14,6 +15,61 @@
 #include "ecs/components/Transform.h"
 
 namespace ECS::Resources {
+
+namespace {
+
+namespace R = Core::Rules;
+
+// The dat's type of a Mill; a farm reseeds itself only beside one of its
+// owner's, as The Conquerors' farms do.
+constexpr int kMillType = 80;
+
+int WoodCost(const R::UnitRules& rules) {
+    for (int i = 0; i < rules.cost_count; ++i) {
+        if (rules.costs[i].resource == R::Res::Wood && rules.costs[i].paid) {
+            return rules.costs[i].amount;
+        }
+    }
+    return 0;
+}
+
+bool HasMill(const entt::registry& registry, Core::PlayerId owner) {
+    auto mills = registry.view<const Components::Building, const Components::Identity,
+                               const Components::Owner>();
+    for (auto mill : mills) {
+        if (mills.get<const Components::Owner>(mill).player_id != owner) continue;
+        if (mills.get<const Components::Building>(mill).state !=
+            Components::BuildingState::Complete) {
+            continue;
+        }
+        const R::UnitRules* rules =
+            Players::UnitOf(registry, owner, mills.get<const Components::Identity>(mill).unit_id);
+        if (rules != nullptr && rules->type == kMillType) return true;
+    }
+    return false;
+}
+
+// The Conquerors: an exhausted farm beside a Mill reseeds itself for its wood,
+// without a villager going back to it. The farm is put back complete, over its
+// harvested-out field.
+bool Reseed(entt::registry& registry, Physics::Grid& grid, entt::entity farm,
+            Core::PlayerId owner, int unit_id, Components::Vector2D at) {
+    const R::UnitRules* rules = Players::UnitOf(registry, owner, unit_id);
+    if (rules == nullptr || !Buildings::LaysCrop(*rules)) return false;
+    Players::Player* player = Players::Find(registry, owner);
+    if (player == nullptr || !HasMill(registry, owner)) return false;
+    const int wood = WoodCost(*rules);
+    if (wood > 0 && Players::Resource(*player, R::Res::Wood) < Core::Fixed32(wood)) return false;
+    const int tile_x = Physics::TileOf(at.x);
+    const int tile_y = Physics::TileOf(at.y);
+    Buildings::Destroy(registry, grid, farm);
+    const entt::entity again = Buildings::Place(registry, grid, unit_id, owner, tile_x, tile_y, true);
+    if (again == entt::null) return false;
+    if (wood > 0) Players::AddResource(*player, R::Res::Wood, Core::Fixed32(0) - Core::Fixed32(wood));
+    return true;
+}
+
+} // namespace
 
 void Exhaust(entt::registry& registry, Physics::Grid& grid, entt::entity resource) {
     if (!registry.valid(resource)) return;
@@ -24,10 +80,20 @@ void Exhaust(entt::registry& registry, Physics::Grid& grid, entt::entity resourc
         const auto* owner = registry.try_get<Components::Owner>(resource);
         const auto* identity = registry.try_get<Components::Identity>(resource);
         const auto* at = registry.try_get<Components::Transform>(resource);
+        const Core::PlayerId player = owner != nullptr ? owner->player_id : Core::PLAYER_GAIA;
+        const int unit_id = identity != nullptr ? identity->unit_id : -1;
+        const Components::Vector2D position = at != nullptr ? at->position : Components::Vector2D{};
         Events::Emit(registry, {.kind = Events::Kind::Exhausted, .subject = resource,
-                                .player = owner != nullptr ? owner->player_id : Core::PLAYER_GAIA,
-                                .id = identity != nullptr ? identity->unit_id : -1,
-                                .at = at != nullptr ? at->position : Components::Vector2D{}});
+                                .player = player, .id = unit_id, .at = position});
+        // A farm that is not Gaia's, and still one of its owner's buildings,
+        // reseeds itself from the Mill the way The Conquerors' does.
+        const bool standing = registry.all_of<Components::Building>(resource) &&
+            registry.get<Components::Building>(resource).state ==
+                Components::BuildingState::Complete;
+        if (standing && player != Core::PLAYER_GAIA && unit_id >= 0 &&
+            Reseed(registry, grid, resource, player, unit_id, position)) {
+            return;
+        }
         Buildings::Destroy(registry, grid, resource);
         return;
     }

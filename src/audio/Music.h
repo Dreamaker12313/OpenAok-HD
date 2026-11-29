@@ -11,7 +11,7 @@ namespace Audio::Music {
 
 void Menus();
 void Credits();
-void Game();
+void Game(int civ = 0, int campaign = 0, int scenario = 0);
 void Ended(bool won);
 // The theme of dat civ `civ`, 0 for a random civ.
 void Civ(int civ);

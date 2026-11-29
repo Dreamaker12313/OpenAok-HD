@@ -1,12 +1,14 @@
 #include "Slides.h"
 
 #include "hal/Audio.h"
+#include "core/Profile.h"
 #include "hal/GraphicCache.h"
 #include "hal/SlpFile.h"
 #include "hal/stb/stb_image.h"
 #include "rendering/Text.h"
 
 #include <algorithm>
+#include <android/log.h>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +19,8 @@
 #include <vector>
 
 namespace Screens::Slides {
+
+std::string g_debug_narration;
 
 namespace Text = Rendering::Text;
 
@@ -49,6 +53,7 @@ struct State {
     bool loaded = false;
     bool done = true;
     bool sound = false;
+    bool scale_pictures = false;
     int fade = 400;              // ms
     int mode = 1;                // 1 a region each, 2 one region
     int end = -1;                // the WND line's time
@@ -58,6 +63,7 @@ struct State {
     HAL::DrsArchive slides;
     std::vector<Item> items;
     SDL_Texture* texture = nullptr;
+    SDL_Texture* backdrop = nullptr;
     std::vector<uint32_t> argb;
     bool dirty = true;
 };
@@ -82,22 +88,65 @@ std::string Lower(std::string s) {
 // campaign/media, then the CD's GAME/CAMPAIGN/MEDIA. Either spelling, for
 // case-sensitive disks.
 std::string FindIn(const std::vector<std::string>& dirs, const std::string& name) {
+    std::vector<std::string> variants{Lower(name), Upper(name), name};
+    const size_t dot = name.find_last_of('.');
+    if (dot != std::string::npos) {
+        const std::string stem = name.substr(0, dot);
+        const std::string ext = Lower(name.substr(dot));
+        if (ext == ".slp") { variants.push_back(stem + ".SLP"); variants.push_back(stem + ".Slp"); }
+        if (ext == ".mm") { variants.push_back(stem + ".MM"); }
+    }
     for (const std::string& dir : dirs) {
-        for (const std::string& n : {Lower(name), Upper(name), name}) {
+        for (const std::string& n : variants) {
             std::error_code ignored;
             if (std::filesystem::exists(dir + n, ignored)) return dir + n;
+        }
+        // Imported files can keep mixed case on a case-sensitive internal
+        // filesystem (x3s1_bEG.slp); match the directory entry by its lower
+        // case name.
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec || !entry.is_regular_file()) continue;
+            const std::string found = entry.path().filename().string();
+            if (Lower(found) == Lower(name)) return entry.path().string();
         }
     }
     return {};
 }
 std::string Media(const std::string& name) {
-    return FindIn({"../assets/original/Campaign/media/", "../original_game_1999/GAME/CAMPAIGN/MEDIA/"},
+    return FindIn({"../assets/original/Campaign/media_intro/",
+                   "../assets/original/Campaign/media/",
+                   "../original_game_1999/GAME/CAMPAIGN/MEDIA/"},
                   name);
 }
 // A script's sound: "campaign\c1s1.mp3" of the game's sound folder.
 std::string Narration(const std::string& name) {
-    return FindIn({"../assets/original/Sound/campaign/", "../original_game_1999/GAME/SOUND/CAMPAIGN/"},
-                  name);
+    std::string file = name;
+    std::replace(file.begin(), file.end(), '\\', '/');
+    const size_t slash = file.find_last_of('/');
+    if (slash != std::string::npos) file = file.substr(slash + 1);
+    std::error_code ec;
+    const std::string stem = file.size() > 4 && file.substr(file.size() - 4) == ".mp3"
+                                 ? file.substr(0, file.size() - 4) : file;
+    const std::string cn[] = {
+        "../assets/original/Sound/campaign/" + stem + "_cn.mp3",
+        "../assets/original/Campaign/Sound/" + stem + "_cn.mp3",
+    };
+    std::string chosen;
+    if (!Core::Profile::Current().english_voices) {
+        for (const std::string& path : cn) {
+            if (std::filesystem::exists(path, ec)) { chosen = path; break; }
+        }
+    }
+    if (chosen.empty()) {
+        chosen = FindIn({"../assets/original/Sound/campaign/",
+                         "../original_game_1999/GAME/SOUND/CAMPAIGN/"}, file);
+    }
+    g_debug_narration = chosen;
+    std::ofstream log("/dev/null", std::ios::app);
+    if (log) log << "NARRATION name=" << name << " stem=" << stem
+                 << " chosen=" << chosen << "\n";
+    return chosen;
 }
 
 bool ReadAll(const std::string& path, std::vector<uint8_t>& out) {
@@ -116,7 +165,25 @@ bool LoadSlp(const std::string& path, HAL::DrsArchive& out) {
 }
 
 // Windows-1252, as the scripts are written, to UTF-8 for the fonts.
+bool ValidUtf8(const std::string& text) {
+    for (size_t i = 0; i < text.size();) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        int n = 0;
+        if (c < 0x80) n = 1;
+        else if ((c & 0xE0) == 0xC0) n = 2;
+        else if ((c & 0xF0) == 0xE0) n = 3;
+        else if ((c & 0xF8) == 0xF0) n = 4;
+        else return false;
+        if (i + n > text.size()) return false;
+        for (int k = 1; k < n; ++k)
+            if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) return false;
+        i += n;
+    }
+    return true;
+}
+
 std::string Utf8(const std::string& text) {
+    if (ValidUtf8(text)) return text;
     static const uint16_t kHigh[32] = {
         0x20AC, 0x81,   0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
         0x2039, 0x0152, 0x8D,   0x017D, 0x8F,   0x90,   0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
@@ -257,6 +324,8 @@ std::vector<Item> ReadScript(const std::string& path, const Look& look, int fade
         if (item.y + item.h - 1 > kH) item.h = kH - item.y;
         if (fade > 1 && (item.type == kText || item.type == kPict)) item.display -= 100 + fade;
         if (item.colour.r == 0 && item.colour.g == 0 && item.colour.b == 0) item.colour = look.text;
+        if (item.type == kText && item.colour.r + item.colour.g + item.colour.b < 180)
+            item.colour = SDL_Color{242, 235, 214, 255};
         items.push_back(std::move(item));
     }
     return items;
@@ -264,19 +333,25 @@ std::vector<Item> ReadScript(const std::string& path, const Look& look, int fade
 
 // An SLP frame's opaque pixels into a buffer of indexes, its hotspot on the point.
 void Stamp(const HAL::DrsArchive& slp, int frame, int x, int y, std::vector<uint8_t>& into,
-           int* w = nullptr, int* h = nullptr) {
+           int* w = nullptr, int* h = nullptr, bool scale = false) {
     HAL::SlpFrame f;
     if (!HAL::SlpDecodeFrame(slp, kSlides, static_cast<uint32_t>(frame), f)) return;
+    const int target_w = scale && w != nullptr && *w > 0 ? *w : static_cast<int>(f.width);
+    const int target_h = scale && h != nullptr && *h > 0 ? *h : static_cast<int>(f.height);
     if (w != nullptr) *w = static_cast<int>(f.width);
     if (h != nullptr) *h = static_cast<int>(f.height);
     const int left = x - f.hotspot_x, top = y - f.hotspot_y;
-    for (uint32_t row = 0; row < f.height; ++row) {
-        const int sy = top + static_cast<int>(row);
+    for (int row = 0; row < target_h; ++row) {
+        const int sy = top + row;
         if (sy < 0 || sy >= kH) continue;
-        for (uint32_t col = 0; col < f.width; ++col) {
-            const int sx = left + static_cast<int>(col);
+        const uint32_t src_row = static_cast<uint32_t>(
+            static_cast<uint64_t>(row) * f.height / static_cast<uint32_t>(target_h));
+        for (int col = 0; col < target_w; ++col) {
+            const int sx = left + col;
             if (sx < 0 || sx >= kW) continue;
-            const size_t i = row * f.width + col;
+            const uint32_t src_col = static_cast<uint32_t>(
+                static_cast<uint64_t>(col) * f.width / static_cast<uint32_t>(target_w));
+            const size_t i = static_cast<size_t>(src_row) * f.width + src_col;
             if (f.alpha[i] != 0) into[static_cast<size_t>(sy) * kW + sx] = f.indexes[i];
         }
     }
@@ -362,6 +437,8 @@ SDL_Rect RectOf(const Item& item) { return SDL_Rect{item.x, item.y, item.w, item
 
 void StartSound(State& s, Item& item, uint32_t now) {
     const std::string path = s.sound ? Narration(item.sound) : std::string{};
+    __android_log_print(ANDROID_LOG_INFO, "OpenAokHD", "SLIDE SND name=%s path=%s sound=%d",
+                        item.sound.c_str(), path.c_str(), s.sound ? 1 : 0);
     if (!path.empty() && HAL::Audio::PlayNarration(path)) {
         item.phase = kShown;
         item.checked = now;
@@ -431,7 +508,8 @@ void Compose(State& s, SDL_Renderer* r) {
         showing = true;
         if (item.alpha != 0) continue;
         if (s.mode == 2) s.pic = s.bak;
-        Stamp(s.slides, item.frame, item.x, item.y, s.pic, &item.w, &item.h);
+        Stamp(s.slides, item.frame, item.x, item.y, s.pic, &item.w, &item.h,
+              s.scale_pictures);
         item.alpha = fades ? 1 : 100;
     }
     for (Item& item : s.items) {
@@ -473,30 +551,46 @@ void Compose(State& s, SDL_Renderer* r) {
     s.dirty = true;
 }
 
+std::string g_last_error;
+
 bool LoadShow(State& s, const Show& show) {
+    g_last_error.clear();
     const bool custom = show.campaign == 0;
     Look look;
-    const std::string sin = custom ? show.name + ".sin"
-                                   : "backgrd" + std::to_string(show.campaign) + ".sin";
-    if (!ReadSin(Media(sin), look)) return false;
+    std::string sin = custom ? show.name + ".sin"
+                             : "backgrd" + std::to_string(show.campaign) + ".sin";
+    // HD ships backgrd1..4 and 8, but not the Conquerors' 5..7. Their x1s*.mm
+    // shows still exist; use the Conquerors' own 4 layout rather than fail.
+    if (!custom && ((show.campaign >= 5 && show.campaign <= 7) || show.campaign == 9))
+        sin = "backgrd4.sin";
+    if (!ReadSin(Media(sin), look)) { g_last_error = "sin " + sin; return false; }
     // The palette: the .sin's own file, or the interface archive's.
+    std::string background = look.background;
+    std::string palette_file = look.palette_file;
+    // The HD backgrdN.slp files are not 8-bit palette art; the original
+    // 800x600 backgrd.slp is, and makes the show visible.
+    if (!custom) { background = "backgrd.slp"; palette_file = "backgrd1.pal"; }
     if (look.palette_id != 0) {
         s.palette = HAL::GraphicCache::Get().InterfacePalette(look.palette_id);
-    } else if (!HAL::LoadJascPalette(Media(look.palette_file), s.palette)) {
-        return false;
+    } else if (!HAL::LoadJascPalette(Media(palette_file), s.palette)) {
+        g_last_error = "pal " + palette_file; return false;
     }
     if (s.palette.size() < 256) s.palette.resize(256);
     HAL::DrsArchive art;
-    if (!LoadSlp(Media(look.background), art)) return false;
+    if (!LoadSlp(Media(background), art)) { g_last_error = "bg " + background; return false; }
     s.bak.assign(static_cast<size_t>(kW) * kH, 0);
     Stamp(art, 0, 0, 0, s.bak);
-    const std::string bln = custom ? show.name + ".bln" : "cam" + std::to_string(show.campaign) + ".bln";
-    if (!ReadBlend(Media(bln), s.blend)) return false;
-    if (!LoadSlp(Media(show.name + ".slp"), s.slides)) return false;
+    std::string blend_file;
+    if (custom) blend_file = show.name + ".bln";
+    else if ((show.campaign >= 5 && show.campaign <= 7) || show.campaign == 9)
+        blend_file = "cam4.bln";
+    else blend_file = "cam" + std::to_string(show.campaign) + ".bln";
+    if (!ReadBlend(Media(blend_file), s.blend)) { g_last_error = "bln " + blend_file; return false; }
+    if (!LoadSlp(Media(show.name + ".slp"), s.slides)) { g_last_error = "slp " + show.name + ".slp"; return false; }
     s.fade = custom ? 500 : 400;
     s.mode = custom ? 2 : 1;
     s.items = ReadScript(Media(show.name + ".mm"), look, s.fade);
-    if (s.items.empty()) return false;
+    if (s.items.empty()) { g_last_error = "mm " + show.name + ".mm"; return false; }
     s.end = -1;
     for (const Item& item : s.items) {
         if (item.type == kWnd) s.end = item.display;
@@ -512,11 +606,22 @@ SDL_Renderer* g_renderer = nullptr;
 
 Show OfScenario(int campaign, int scenario, bool beginning) {
     char name[32];
-    std::snprintf(name, sizeof(name), beginning ? "c%ds%d_beg" : "c%ds%d_end", campaign, scenario);
+    if (campaign >= 9 && campaign <= 12)
+        std::snprintf(name, sizeof(name), beginning ? "x%ds%d_beg" : "x%ds%d_end",
+                      campaign - 8, scenario);
+    else if (campaign >= 5 && campaign <= 8)
+        std::snprintf(name, sizeof(name), beginning ? "x%ds%d_beg" : "x%ds%d_end",
+                      campaign - 4, scenario);
+    else
+        std::snprintf(name, sizeof(name), beginning ? "c%ds%d_beg" : "c%ds%d_end",
+                      campaign, scenario);
     return Show{name, campaign};
 }
 
 Show Custom(const std::string& name) { return Show{name, 0}; }
+Show Named(const std::string& name, int campaign) { return Show{name, campaign}; }
+const std::string& LastError() { return g_last_error; }
+const std::string& DebugNarration() { return g_debug_narration; }
 
 bool Start(const Show& show, bool sound, SDL_Renderer* r) {
     Stop();
@@ -526,9 +631,37 @@ bool Start(const Show& show, bool sound, SDL_Renderer* r) {
     s = State{};
     s.texture = texture;
     s.sound = sound;
+    s.scale_pictures = show.name == "intro";
     s.loaded = LoadShow(s, show);
+    __android_log_print(ANDROID_LOG_INFO, "OpenAokHD", "SLIDES start name=%s ok=%d error=%s",
+                        show.name.c_str(), s.loaded ? 1 : 0, g_last_error.c_str());
+    {
+        std::ofstream log("/dev/null", std::ios::app);
+        if (log) log << "SLIDES start name=" << show.name << " ok=" << s.loaded
+                     << " error=" << g_last_error << "\n";
+    }
     s.done = !s.loaded;
     s.dirty = true;
+    {
+        int w = 0, h = 0, channels = 0;
+        std::string backdrop_path = "../assets/extracted_data/campaign_menu/background.png";
+        if (show.campaign >= 5 && show.campaign <= 9 && show.campaign != 8) {
+            const int x = show.campaign == 9 ? 4 : show.campaign - 4;
+            backdrop_path = "../assets/extracted_data/campaign_menu/xcam/xcam" +
+                            std::to_string(x) + "_map.png";
+        }
+        stbi_uc* pixels = stbi_load(backdrop_path.c_str(), &w, &h, &channels, 4);
+        if (pixels != nullptr) {
+            SDL_Surface* surface = SDL_CreateRGBSurfaceFrom(pixels, w, h, 32, w * 4,
+                                                            0x000000FF, 0x0000FF00, 0x00FF0000,
+                                                            0xFF000000);
+            if (surface != nullptr) {
+                s.backdrop = SDL_CreateTextureFromSurface(r, surface);
+                SDL_FreeSurface(surface);
+            }
+            stbi_image_free(pixels);
+        }
+    }
     return s.loaded;
 }
 
@@ -555,13 +688,31 @@ void Draw(SDL_Renderer* r) {
     if (s.dirty) {
         s.argb.resize(static_cast<size_t>(kW) * kH);
         for (size_t i = 0; i < s.argb.size(); ++i) {
-            const HAL::PaletteColor& c = s.palette[s.screen[i]];
-            s.argb[i] = 0xFF000000u | (uint32_t(c.r) << 16) | (uint32_t(c.g) << 8) | c.b;
+            const uint8_t index = s.screen[i];
+            const HAL::PaletteColor& c = s.palette[index];
+            const uint32_t a = s.screen[i] == s.bak[i] ? 0u : 0xFF000000u;
+            s.argb[i] = a | (uint32_t(c.r) << 16) | (uint32_t(c.g) << 8) | c.b;
         }
         SDL_UpdateTexture(s.texture, nullptr, s.argb.data(), kW * 4);
         s.dirty = false;
     }
-    const SDL_Rect dst = {0, 0, kW, kH};
+    int out_w = kW, out_h = kH;
+    SDL_GetRendererOutputSize(r, &out_w, &out_h);
+    const float scale = std::min(static_cast<float>(out_w) / kW,
+                                 static_cast<float>(out_h) / kH);
+    const int w = static_cast<int>(kW * scale);
+    const int h = static_cast<int>(kH * scale);
+    if (s.backdrop != nullptr) {
+        int bw = 0, bh = 0;
+        SDL_QueryTexture(s.backdrop, nullptr, nullptr, &bw, &bh);
+        const float cover = std::max(static_cast<float>(out_w) / std::max(1, bw),
+                                     static_cast<float>(out_h) / std::max(1, bh));
+        const int cw = static_cast<int>(bw * cover), ch = static_cast<int>(bh * cover);
+        const SDL_Rect back = {(out_w - cw) / 2, (out_h - ch) / 2, cw, ch};
+        SDL_RenderCopy(r, s.backdrop, nullptr, &back);
+    }
+    SDL_SetTextureBlendMode(s.texture, SDL_BLENDMODE_BLEND);
+    const SDL_Rect dst = {(out_w - w) / 2, (out_h - h) / 2, w, h};
     SDL_RenderCopy(r, s.texture, nullptr, &dst);
 }
 
@@ -579,6 +730,8 @@ bool TakeIntro() {
 
 void Stop() {
     State& s = S();
+    if (s.backdrop != nullptr) SDL_DestroyTexture(s.backdrop);
+    s.backdrop = nullptr;
     if (s.sound) HAL::Audio::StopNarration();
     s.sound = false;
     s.loaded = false;

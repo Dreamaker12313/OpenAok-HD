@@ -97,7 +97,9 @@ void LooseOne(entt::registry& registry, entt::entity shooter, entt::entity targe
         sprite.slp_id = art.slp_id;
         sprite.is_file_sprite = true;
         sprite.frames_per_angle = std::max(1, art.frame_count);
-        sprite.angles = std::max(1, art.angle_count);
+        // The missile art is drawn pointing up; its rotation is applied when
+        // rendering, along the screen-space flight vector.
+        sprite.angles = 1;
         sprite.still = true;
         sprite.shadow_resolved = true;
         sprite.width = 0;
@@ -207,9 +209,17 @@ Volley VolleyOf(const entt::registry& registry, entt::entity shooter) {
     const R::UnitRules* rules = Combat::FightingRules(registry, shooter);
     if (rules == nullptr || rules->attack_count == 0) return volley;
     volley.own = rules->projectile >= 0 ? 1 : 0;
-    if (!registry.all_of<Components::Building>(shooter)) return volley;
     const int secondary = rules->secondary_projectile >= 0 ? rules->secondary_projectile
                                                            : rules->projectile;
+    if (!registry.all_of<Components::Building>(shooter)) {
+        // A repeating crossbow -- the Chu Ko Nu and its elite -- carries
+        // several missiles in one volley, not just a building's arrows.
+        if (secondary >= 0 && rules->max_missiles > 0 && rules->missiles.ToInt() > 1) {
+            const int count = std::min(rules->missiles.ToInt(), rules->max_missiles);
+            volley.extra = std::max(0, count - 1);
+        }
+        return volley;
+    }
     if (secondary < 0 || rules->max_missiles <= 0) return volley;
     // The count's first missile is the building's own, which a Town Center
     // does not have.

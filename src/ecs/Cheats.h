@@ -24,12 +24,14 @@ enum Code : int {
     kMarco,           // "marco": the whole map explored (again to undo)
     kPolo,            // "polo": no fog of war (again to undo)
     kAegis,           // "aegis": building, gathering and training at once
+    kFastProduction,  // "fast production": what buildings make is done at once
     kNaturalWonders,  // "natural wonders": command nature's animals
     kWinner,          // "i r winner": win the game
     kBlackDeath,      // "black death": every enemy destroyed
     kWimpy,           // "wimpywimpywimpy": destroy yourself
     kCobra,           // "how do you turn this on": a Cobra car
     kSmithereens,     // "to smithereens": a Saboteur
+    kMonkeyHead,      // "i love the monkey head": VDML, the debug villager
     // "torpedo1" .. "torpedo8": player n destroyed -- kTorpedo + n.
     kTorpedo = 100,
 };
@@ -40,6 +42,7 @@ enum Code : int {
 struct Toggles {
     uint16_t aegis = 0;
     uint16_t nature = 0;
+    uint16_t production = 0;
 };
 
 // The cheat a chat line is, or kNone. Case and the spaces around it do not
@@ -53,6 +56,10 @@ bool Apply(entt::registry& registry, Physics::Grid& grid, Core::PlayerId player,
 // Whether `player` has "aegis" on: its buildings go up, its villagers fill
 // their loads and its buildings finish what they make, at once.
 bool Aegis(const entt::registry& registry, Core::PlayerId player);
+
+// Whether `player` has "fast production" on: what its buildings make is done
+// at once, while gathering and building keep their normal pace.
+bool FastProduction(const entt::registry& registry, Core::PlayerId player);
 
 // Whether `player` commands nature's animals ("natural wonders").
 bool CommandsNature(const entt::registry& registry, Core::PlayerId player);

@@ -21,6 +21,7 @@
 #include "ecs/components/Mortal.h"
 #include "ecs/components/Owner.h"
 #include "ecs/components/Path.h"
+#include "ecs/components/Sight.h"
 #include "ecs/components/Sprite.h"
 #include "ecs/components/Transform.h"
 #include "ecs/components/Worker.h"
@@ -46,6 +47,9 @@ constexpr int32_t kFleeMs = 6000;
 
 // How often herdables look about them, staggered by entity.
 constexpr int32_t kHerdCheckTicks = 8;
+// Herdables are claimed from four tiles away, not at the sheep's own LOS of
+// two: the original tames a flock as a villager walks up to it.
+constexpr float kHerdClaimTiles = 4.0f;
 
 // A flier's height above the ground, in height units, which the original
 // draws half a tile's height each.
@@ -166,17 +170,18 @@ void Herd(entt::registry& registry, const Physics::Grid& grid, uint64_t tick) {
         bool kept = false;
         entt::entity nearest = entt::null;
         Core::Fixed32 nearest_d{};
-        Nearby::ForEachNear(near, at, rules->los, [&](entt::entity unit) {
+        Nearby::ForEachNear(near, at, kHerdClaimTiles, [&](entt::entity unit) {
             if (kept) return;
             const Core::PlayerId player = units.get<Components::Owner>(unit).player_id;
             if (player == Core::PLAYER_GAIA) return;
             // Out of sight on either axis is out of sight: the cheap test first.
             const auto& p = units.get<const Components::Transform>(unit).position;
-            if (Core::FixedMath::Abs(p.x - at.x) > rules->los || Core::FixedMath::Abs(p.y - at.y) > rules->los) {
+            const Core::Fixed32 claim = Core::Fixed32(kHerdClaimTiles);
+            if (Core::FixedMath::Abs(p.x - at.x) > claim || Core::FixedMath::Abs(p.y - at.y) > claim) {
                 return;
             }
             const Core::Fixed32 d = Core::FixedMath::Distance(p.x - at.x, p.y - at.y);
-            if (d > rules->los || !Claims(registry, unit)) return;
+            if (d > claim || !Claims(registry, unit)) return;
             if (player == owner) {
                 kept = true;
                 return;
@@ -195,6 +200,11 @@ void Herd(entt::registry& registry, const Physics::Grid& grid, uint64_t tick) {
         auto& owner = registry.get<Components::Owner>(animal);
         const Core::PlayerId was = owner.player_id;
         owner.player_id = player;
+        // A tamed herdable scouts for its owner: at least four tiles of
+        // sight, even where the dat gives a sheep only two.
+        auto& sight = registry.get_or_emplace<Components::Sight>(animal);
+        sight.radius = std::max(sight.radius, 4);
+        sight.footprint = false;
         // A sheep changing hands stops wherever it was being led.
         registry.remove<Components::Path>(animal);
         Events::Emit(registry, {.kind = Events::Kind::Claimed, .subject = animal, .player = player,

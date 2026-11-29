@@ -82,6 +82,7 @@ bool Window::Init(const Config& config) {
 
 bool Window::SetGameSize(int width, int height) {
     if (frame) SDL_DestroyTexture(frame);
+    if (scene) { SDL_DestroyTexture(scene); scene = nullptr; scene_w = scene_h = 0; }
     frame = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
                               SDL_TEXTUREACCESS_TARGET, width, height);
     if (!frame) {
@@ -142,6 +143,7 @@ bool Window::Fullscreen() const {
 
 void Window::Shutdown() {
     if (g_main == this) g_main = nullptr;
+    if (scene)    { SDL_DestroyTexture(scene);     scene = nullptr; }
     if (frame)    { SDL_DestroyTexture(frame);     frame = nullptr; }
     if (renderer) { SDL_DestroyRenderer(renderer); renderer = nullptr; }
     if (window)   { SDL_DestroyWindow(window);     window = nullptr; }
@@ -149,7 +151,49 @@ void Window::Shutdown() {
 }
 
 void Window::BeginFrame() {
+    world_active = false;
+    scene_scale = 1.0f;
     SDL_SetRenderTarget(renderer, frame);
+}
+
+void Window::SetWorldScale(float scale) {
+    scale = std::clamp(scale, 0.5f, 1.0f);
+    if (std::abs(scale - scene_scale) < 0.01f && scene != nullptr) return;
+    scene_scale = scale;
+    if (scene) { SDL_DestroyTexture(scene); scene = nullptr; scene_w = scene_h = 0; }
+}
+
+void Window::BeginWorld() {
+    if (scene_scale >= 0.999f) {
+        BeginFrame();
+        world_active = true;
+        return;
+    }
+    scene_w = std::max(1, static_cast<int>(game_w * scene_scale) & ~1);
+    scene_h = std::max(1, static_cast<int>(game_h * scene_scale) & ~1);
+    if (scene == nullptr) {
+        scene = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888,
+                                  SDL_TEXTUREACCESS_TARGET, scene_w, scene_h);
+        if (scene == nullptr) {
+            BeginFrame();
+            world_active = true;
+            return;
+        }
+    }
+    world_active = true;
+    SDL_SetRenderTarget(renderer, scene);
+    SDL_RenderSetScale(renderer, static_cast<float>(scene_w) / game_w,
+                       static_cast<float>(scene_h) / game_h);
+}
+
+void Window::EndWorld() {
+    if (!world_active || scene == nullptr || SDL_GetRenderTarget(renderer) != scene) return;
+    SDL_SetRenderTarget(renderer, frame);
+    world_active = false;
+    SDL_RenderSetScale(renderer, 1.0f, 1.0f);
+    const SDL_Rect dst{0, 0, game_w, game_h};
+    SDL_SetTextureScaleMode(scene, SDL_ScaleModeLinear);
+    SDL_RenderCopy(renderer, scene, nullptr, &dst);
 }
 
 void Window::Clear(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -227,6 +271,46 @@ SDL_Rect Window::ToWindow(const SDL_Rect& in_game) const {
                     area.y + static_cast<int>(std::lround(in_game.y * sy)),
                     static_cast<int>(std::lround(in_game.w * sx)), static_cast<int>(std::lround(in_game.h * sy))};
 }
+
+namespace {
+bool g_touch_mode =
+#ifdef __ANDROID__
+    true;
+#else
+    false;
+#endif
+}
+
+void ObserveInput(const SDL_Event& event) {
+#ifdef __ANDROID__
+    // Android delivers touch as synthetic mouse events too, so there is no
+    // reliable "real mouse" bit. The phone build is touch-first: always hide
+    // the game-drawn pointer.
+    (void)event;
+    g_touch_mode = true;
+    return;
+#else
+    switch (event.type) {
+    case SDL_FINGERDOWN:
+    case SDL_FINGERMOTION:
+    case SDL_FINGERUP:
+        g_touch_mode = true; break;
+    case SDL_MOUSEMOTION:
+        g_touch_mode = event.motion.which == SDL_TOUCH_MOUSEID; break;
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+        g_touch_mode = event.button.which == SDL_TOUCH_MOUSEID; break;
+    case SDL_KEYDOWN:
+    case SDL_CONTROLLERAXISMOTION:
+    case SDL_CONTROLLERBUTTONDOWN:
+    case SDL_CONTROLLERBUTTONUP:
+        g_touch_mode = false; break;
+    default: break;
+    }
+#endif
+}
+
+bool TouchMode() { return g_touch_mode; }
 
 void Window::TranslateEvent(SDL_Event& event) const {
     // A finger on a touch screen, or a controller's button: made into the

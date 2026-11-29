@@ -1,6 +1,8 @@
 #include "InputManager.h"
+#include "thor/Thor.h"
 #include "hal/Pad.h"
 #include "hal/Touch.h"
+#include "hal/Pointer.h"
 #include "hal/Window.h"
 #include "audio/Voices.h"
 #include "rendering/HudLayout.h"
@@ -16,6 +18,7 @@
 #include "ecs/Buildings.h"
 #include "core/IsometricMath.h"
 #include "core/CommandQueue.h"
+#include "ecs/Orders.h"
 #include "ecs/components/Mortal.h"
 #include "ecs/components/Transform.h"
 #include "ecs/components/Selectable.h"
@@ -33,6 +36,8 @@
 #include "core/Hotkeys.h"
 #include "core/Strings.h"
 #include "ecs/Garrisons.h"
+#include "ecs/components/Garrison.h"
+#include "ecs/components/Relic.h"
 #include "ecs/Relics.h"
 #include "ecs/Trade.h"
 #include "ecs/Vision.h"
@@ -48,10 +53,26 @@
 #include "ecs/DropSites.h"
 #include "ecs/Monks.h"
 #include <algorithm>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 #include <limits>
 #include <cmath>
 
 namespace {
+
+// The renderer of the event being handled; the default-card commands run
+// from InputManager but need the camera helpers.
+Rendering::Renderer* g_active_renderer = nullptr;
+
+// The keyboard's modifiers plus the on-screen sticky Shift button.
+SDL_Keymod ActiveMods() {
+    SDL_Keymod mods = SDL_GetModState();
+    if (HAL::Touch::ShiftHeld()) mods = static_cast<SDL_Keymod>(mods | KMOD_SHIFT);
+    return mods;
+}
+
+static void GroupTrace(const char*, int = -1, int = -1) {}
 
 // An order given at something: the unit the order is spoken for answers it,
 // and the thing the order was given at flashes green for a second and a
@@ -108,7 +129,7 @@ int OutOfReach(const entt::registry& registry, entt::entity attacker, entt::enti
 // Whether a right-click on one of the player's buildings sends whoever it can
 // shelter inside: Alt held, or One-Click Garrisoning on in the Options.
 bool GarrisonKey() {
-    return (SDL_GetModState() & KMOD_ALT) != 0 || Core::Profile::Current().one_click_garrison;
+    return (ActiveMods() & KMOD_ALT) != 0 || Core::Profile::Current().one_click_garrison;
 }
 
 } // namespace
@@ -138,12 +159,357 @@ void InputManager::MinimapJump(Rendering::Renderer& renderer, ECS::Simulation& s
     renderer.camera_y = renderer.target_camera_y;
 }
 
+bool InputManager::MinimapButtonClick(ECS::Simulation& sim, Rendering::Renderer& renderer,
+                                     float x, float y) {
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OpenAokHD", "MINICLICK enter x=%.1f y=%.1f win=%dx%d",
+                        x, y, last_win_w, last_win_h);
+#endif
+    if (last_win_w <= 0 || last_win_h <= 0) return false;
+    const auto panel = Rendering::UIRenderer::PanelSpace(last_win_w, last_win_h);
+    int px = 0, py = 0;
+    panel.ToSpace(static_cast<int>(x), static_cast<int>(y), px, py);
+    const int mm = Rendering::UIRenderer::MinimapButtonAt(panel.w, px, py);
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OpenAokHD",
+                        "MINIBTN screen=(%.1f,%.1f) panel=(%d,%d) local=(%d,%d) button=%d",
+                        x, y, panel.w, panel.h, px, py, mm);
+#endif
+    if (mm < 0) {
+        // Fingers land a little left of the small minimap button. Treat the
+        // lower-left corner of the minimap block as the idle button too.
+        const float rx = x / static_cast<float>(last_win_w);
+        const float ry = y / static_cast<float>(last_win_h);
+        if (rx > 0.815f && rx < 0.86f && ry > 0.86f && ry < 0.97f) {
+            if (idle_military_next) NextIdleMilitary(sim, renderer);
+            else NextIdleVillager(sim, renderer);
+            idle_military_next = !idle_military_next;
+            return true;
+        }
+        return false;
+    }
+    if (mm == Rendering::kHelpToggle) {
+        static uint32_t last_help_click = 0;
+        const uint32_t now = SDL_GetTicks();
+        if (now - last_help_click < 360) {
+            Rendering::UIRenderer::ActivateMinimapButton(Rendering::kAdvancedCommands);
+            last_help_click = 0;
+        } else {
+            Rendering::UIRenderer::ActivateMinimapButton(Rendering::kHelpToggle);
+            last_help_click = now;
+        }
+        return true;
+    }
+    if (mm == Rendering::kSignalAllies) {
+        pending_order = PendingOrder::Flare;
+    } else if (mm == Rendering::kIdleVillager) {
+        if (idle_military_next) NextIdleMilitary(sim, renderer);
+        else NextIdleVillager(sim, renderer);
+        idle_military_next = !idle_military_next;
+    } else if (Rendering::UIRenderer::ActivateMinimapButton(mm)) {
+        NextIdleVillager(sim, renderer);
+    }
+    return true;
+}
+
+void InputManager::RightClick(ECS::Simulation& sim, Rendering::Renderer& renderer, float x,
+                              float y) {
+    // Buttons round the mini-map keep their click even in right-button mode.
+    if (MinimapButtonClick(sim, renderer, x, y)) return;
+    // The mini-map is always a view jump, whatever the world-button mode or
+    // whether the HUD hit test happened to claim the edge pixel.
+    if (last_win_w > 0 && last_win_h > 0 &&
+        x > last_win_w * 0.80f && y > last_win_h * 0.72f) {
+        MinimapJump(renderer, sim, static_cast<int>(x), static_cast<int>(y));
+        return;
+    }
+    // A tap on one of our own units or buildings always changes the
+    // selection, even while something else is selected and moving. Orders go
+    // to trees, enemies and open ground.
+    {
+        entt::entity target = Rendering::EntityRenderer::PickAt(
+            sim.GetRegistry(), x / renderer.camera_zoom, y / renderer.camera_zoom);
+        if (target != entt::null) {
+            // A tap on a tree often overlaps a villager's sprite. A resource
+            // at the point wins over selecting the unit there.
+            const auto wc = Rendering::Ground::Pick(
+                sim.GetGrid(), x / renderer.camera_zoom + renderer.camera_x,
+                y / renderer.camera_zoom + renderer.camera_y);
+            bool on_resource = false;
+            auto nodes = sim.GetRegistry().view<ECS::Components::Transform,
+                                                ECS::Components::Resource>();
+            for (auto e : nodes) {
+                const auto& at = nodes.get<ECS::Components::Transform>(e).position;
+                const float dx = at.x.ToFloat() - static_cast<float>(wc.first);
+                const float dy = at.y.ToFloat() - static_cast<float>(wc.second);
+                if (dx * dx + dy * dy <= 0.9f * 0.9f) { on_resource = true; break; }
+            }
+            const auto* owner = sim.GetRegistry().try_get<ECS::Components::Owner>(target);
+            bool own_selected = false;
+            {
+                auto sel = sim.GetRegistry().view<ECS::Components::Selectable,
+                                                  ECS::Components::Owner>();
+                for (auto e : sel) {
+                    if (!sel.get<ECS::Components::Selectable>(e).is_selected ||
+                        sel.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+                    if (sim.GetRegistry().any_of<ECS::Components::Combat,
+                                                 ECS::Components::Monk>(e)) {
+                        own_selected = true;
+                        break;
+                    }
+                }
+            }
+            if (!on_resource && !own_selected && owner != nullptr &&
+                sim.GetRegistry().all_of<ECS::Components::Selectable>(target) &&
+                ECS::Vision::Shows(sim.GetRegistry(), Core::LocalPlayer(), target)) {
+                auto sel = sim.GetRegistry().view<ECS::Components::Selectable>();
+                for (auto e : sel) sel.get<ECS::Components::Selectable>(e).is_selected = (e == target);
+                Audio::Voices::Selected(sim.GetRegistry(), Core::LocalPlayer());
+                return;
+            }
+            if (!on_resource && owner != nullptr && owner->player_id == Core::LocalPlayer() &&
+                sim.GetRegistry().all_of<ECS::Components::Selectable>(target) &&
+                ECS::Vision::Shows(sim.GetRegistry(), Core::LocalPlayer(), target) &&
+                HAL::Touch::ShiftHeld()) {
+                if (group_edit == 0) group_edit = SelectedGroup(sim);
+                if (group_edit > 0) {
+                    auto& picked = sim.GetRegistry().get<ECS::Components::Selectable>(target);
+                    if (picked.group == group_edit) {
+                        picked.group = 0;
+                        picked.is_selected = false;
+                        GroupTrace("remove", group_edit, static_cast<int>(entt::to_integral(target)));
+                    } else {
+                        picked.group = group_edit;
+                        picked.is_selected = true;
+                        GroupTrace("add", group_edit, static_cast<int>(entt::to_integral(target)));
+                    }
+                    SyncGroupEdit(sim);
+                    Audio::Voices::Selected(sim.GetRegistry(), Core::LocalPlayer());
+                    return;
+                }
+            }
+            if (!on_resource && !own_selected && owner != nullptr &&
+                owner->player_id == Core::LocalPlayer() &&
+                sim.GetRegistry().all_of<ECS::Components::Selectable>(target) &&
+                ECS::Vision::Shows(sim.GetRegistry(), Core::LocalPlayer(), target)) {
+                const uint32_t now = SDL_GetTicks();
+                const int tap_kind =
+                    sim.GetRegistry().all_of<ECS::Components::Identity>(target)
+                        ? sim.GetRegistry().get<ECS::Components::Identity>(target).unit_id : -1;
+                if (group_select_kind >= 0) {
+                    const bool in_group = tap_kind == group_select_kind &&
+                        sim.GetRegistry().get<ECS::Components::Selectable>(target).is_selected;
+                    if (in_group) {
+                        auto sel = sim.GetRegistry().view<ECS::Components::Selectable>();
+                        for (auto e : sel) sel.get<ECS::Components::Selectable>(e).is_selected = false;
+                        group_select_kind = -1;
+                        last_tap_unit = entt::null;
+                        return;
+                    }
+                    group_select_kind = -1;
+                }
+                const auto& tap_at = sim.GetRegistry().get<ECS::Components::Transform>(target);
+                const float tap_dx = tap_at.position.x.ToFloat() - last_tap_x;
+                const float tap_dy = tap_at.position.y.ToFloat() - last_tap_y;
+                const bool near_same = tap_kind >= 0 && tap_kind == last_tap_kind &&
+                                       tap_dx * tap_dx + tap_dy * tap_dy <= 2.0f * 2.0f;
+                if ((target == last_tap_unit || near_same) && now - last_tap_at < 460 &&
+                    tap_kind >= 0) {
+                    // Double tap: every one of the player's units of this kind
+                    // on screen. Villagers count as one kind.
+                    const int kind = sim.GetRegistry().get<ECS::Components::Identity>(target).unit_id;
+                    const bool tap_building =
+                        sim.GetRegistry().all_of<ECS::Components::Building>(target);
+                    auto villager = [&](entt::entity e) {
+                        const auto* w = sim.GetRegistry().try_get<ECS::Components::Worker>(e);
+                        return w != nullptr && w->gatherer < 0;
+                    };
+                    const bool all_villagers = villager(target);
+                    const int limit = SelectionLimit();
+                    int taken = 0;
+                    auto all = sim.GetRegistry().view<ECS::Components::Transform,
+                                                    ECS::Components::Selectable,
+                                                    ECS::Components::Owner>();
+                    // If every same-kind unit already on screen is selected,
+                    // another double-tap clears the selection.
+                    int on_screen = 0, chosen = 0;
+                    for (auto e : all) {
+                        if (all.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+                        if (!tap_building && !ECS::Vision::Shows(sim.GetRegistry(), Core::LocalPlayer(), e)) continue;
+                        if (all_villagers ? !villager(e)
+                                          : (sim.GetRegistry().try_get<ECS::Components::Identity>(e) == nullptr ||
+                                             sim.GetRegistry().get<ECS::Components::Identity>(e).unit_id != kind)) {
+                            continue;
+                        }
+                        if (!tap_building) {
+                            const auto& at = all.get<ECS::Components::Transform>(e).position;
+                            const auto sp = Core::IsometricMath::WorldToScreen(at.x, at.y);
+                            const float sx = sp.x - renderer.camera_x;
+                            const float sy = sp.y - renderer.camera_y;
+                            if (sx < 0 || sy < 0 || sx >= last_win_w / renderer.camera_zoom ||
+                                sy >= last_win_h / renderer.camera_zoom) continue;
+                        }
+                        ++on_screen;
+                        chosen += all.get<ECS::Components::Selectable>(e).is_selected ? 1 : 0;
+                    }
+                    for (auto e : all) {
+                        auto& sel = all.get<ECS::Components::Selectable>(e);
+                        sel.is_selected = false;
+                        if (taken >= limit) continue;
+                        if (all.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+                        if (!tap_building && !ECS::Vision::Shows(sim.GetRegistry(), Core::LocalPlayer(), e)) continue;
+                        if (all_villagers) {
+                            if (!villager(e)) continue;
+                        } else {
+                            const auto* id = sim.GetRegistry().try_get<ECS::Components::Identity>(e);
+                            if (id == nullptr || id->unit_id != kind) continue;
+                        }
+                        if (!tap_building) {
+                            const auto& at = all.get<ECS::Components::Transform>(e).position;
+                            const auto sp = Core::IsometricMath::WorldToScreen(at.x, at.y);
+                            const float sx = sp.x - renderer.camera_x;
+                            const float sy = sp.y - renderer.camera_y;
+                            if (sx < 0 || sy < 0 || sx >= last_win_w / renderer.camera_zoom ||
+                                sy >= last_win_h / renderer.camera_zoom) continue;
+                        }
+                        sel.is_selected = true;
+                        ++taken;
+                    }
+                    group_select_kind = kind;
+                    last_tap_unit = entt::null;
+                    return;
+                }
+                last_tap_unit = target;
+                last_tap_at = now;
+                const bool already = sim.GetRegistry()
+                    .get<ECS::Components::Selectable>(target).is_selected;
+                if (!already) {
+                    auto sel = sim.GetRegistry().view<ECS::Components::Selectable>();
+                    for (auto e : sel) {
+                        sel.get<ECS::Components::Selectable>(e).is_selected = (e == target);
+                    }
+                }
+                // Tapping one of our units only selects it; it never doubles
+                // as a move order, even when it was already selected.
+                return;
+            }
+        }
+    }
+    bool any_selected = false;
+    auto selected = sim.GetRegistry().view<ECS::Components::Selectable,
+                                           ECS::Components::Owner>();
+    for (auto e : selected) {
+        if (selected.get<ECS::Components::Owner>(e).player_id == Core::LocalPlayer() &&
+            selected.get<ECS::Components::Selectable>(e).is_selected) {
+            any_selected = true;
+            break;
+        }
+    }
+    if (!any_selected) {
+        TouchOrder(sim, renderer, x, y);
+        return;
+    }
+    {
+        const auto wc = Rendering::Ground::Pick(
+            sim.GetGrid(), x / renderer.camera_zoom + renderer.camera_x,
+            y / renderer.camera_zoom + renderer.camera_y);
+        if (!ECS::Vision::Explored(sim.GetRegistry(), Core::LocalPlayer(),
+                                   static_cast<int>(std::floor(wc.first)),
+                                   static_cast<int>(std::floor(wc.second)))) {
+            // No target can be seen there, but a move into the fog is legal.
+            TouchOrder(sim, renderer, x, y);
+            return;
+        }
+    }
+    SDL_Event down{}, up{};
+    down.type = SDL_MOUSEBUTTONDOWN;
+    down.button.button = SDL_BUTTON_RIGHT;
+    down.button.state = SDL_PRESSED;
+    down.button.clicks = 1;
+    down.button.x = static_cast<Sint32>(x);
+    down.button.y = static_cast<Sint32>(y);
+    up = down;
+    up.type = SDL_MOUSEBUTTONUP;
+    up.button.state = SDL_RELEASED;
+    ProcessEvent(down, sim, renderer);
+    ProcessEvent(up, sim, renderer);
+}
+
+void InputManager::TouchOrder(ECS::Simulation& sim, Rendering::Renderer& renderer, float x, float y) {
+    auto& registry = sim.GetRegistry();
+    const float world_x = x / renderer.camera_zoom + renderer.camera_x;
+    const float world_y = y / renderer.camera_zoom + renderer.camera_y;
+    const auto wc = Rendering::Ground::Pick(sim.GetGrid(), world_x, world_y);
+    std::vector<entt::entity> units;
+    auto picked = registry.view<ECS::Components::Selectable, ECS::Components::Owner>();
+    for (auto e : picked) {
+        if (!picked.get<ECS::Components::Selectable>(e).is_selected) continue;
+        if (picked.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+        if (registry.all_of<ECS::Components::Building>(e)) continue;
+        units.push_back(e);
+    }
+    // A plain ground order is a move, not the attack-move or target order
+    // left waiting by a command button.
+    pending_order = PendingOrder::None;
+    placing_building = false;
+    if (units.empty()) {
+        // One-button play: in right-button mode a tap on one of the player's
+        // units selects it; the next tap on the ground gives the order.
+        entt::entity art = Rendering::EntityRenderer::PickAt(
+            registry, x / renderer.camera_zoom, y / renderer.camera_zoom);
+        auto own = [&](entt::entity e) {
+            const auto* o = registry.try_get<ECS::Components::Owner>(e);
+            return o != nullptr && o->player_id == Core::LocalPlayer() &&
+                   registry.all_of<ECS::Components::Selectable>(e) &&
+                   ECS::Vision::Shows(registry, Core::LocalPlayer(), e);
+        };
+        if (art == entt::null || !own(art)) {
+            // A finger is wider than a sprite: take the nearest own unit to
+            // the picked ground, within a couple of tiles.
+            const auto wc = Rendering::Ground::Pick(
+                sim.GetGrid(), x / renderer.camera_zoom + renderer.camera_x,
+                y / renderer.camera_zoom + renderer.camera_y);
+            float best = 4.0f;
+            auto candidates = registry.view<ECS::Components::Transform,
+                                            ECS::Components::Selectable>();
+            for (auto e : candidates) {
+                if (!own(e)) continue;
+                const auto& at = candidates.get<ECS::Components::Transform>(e).position;
+                const float dx = at.x.ToFloat() - static_cast<float>(wc.first);
+                const float dy = at.y.ToFloat() - static_cast<float>(wc.second);
+                const float d = dx * dx + dy * dy;
+                if (d <= best) { best = d; art = e; }
+            }
+        }
+        if (art != entt::null && own(art)) {
+            auto sel = registry.view<ECS::Components::Selectable>();
+            for (auto e : sel) sel.get<ECS::Components::Selectable>(e).is_selected = (e == art);
+                return;
+        }
+        return;
+    }
+    const float tx = static_cast<float>(wc.first), ty = static_cast<float>(wc.second);
+    __android_log_print(ANDROID_LOG_INFO, "OpenAokHD",
+                        "TOUCHORDER units=%zu screen=(%.1f,%.1f) world=(%.1f,%.1f) tile=(%.1f,%.1f)",
+                        units.size(), x, y, world_x, world_y, wc.first, wc.second);
+    Rendering::EntityRenderer::AddMoveMarker(tx, ty);
+    for (entt::entity unit : units) {
+        ECS::Orders::Execute(registry, sim.GetGrid(),
+                             MoveCommand{unit, Fixed32(tx), Fixed32(ty), Core::LocalPlayer()});
+    }
+    Answered(registry, units.front(), Audio::Voices::Order::Move, entt::null);
+}
+
 void InputManager::GivePendingOrder(ECS::Simulation& sim, float x, float y) {
     auto& registry = sim.GetRegistry();
     const PendingOrder order = pending_order;
     pending_order = PendingOrder::None;
     // A signal to the allies goes up wherever it was pointed, whatever is
     // selected.
+    if (order == PendingOrder::AttackGround) {
+        if (g_active_renderer != nullptr) TouchOrder(sim, *g_active_renderer, x, y);
+        return;
+    }
     if (order == PendingOrder::Flare) {
         CommandQueue::Get().PushCommand(FlareCommand{Fixed32(x), Fixed32(y), Core::LocalPlayer()});
         return;
@@ -245,14 +611,20 @@ void InputManager::GivePendingOrder(ECS::Simulation& sim, float x, float y) {
 
     // A building of the player's under the click, by its footprint.
     auto building_at = [&]() {
-        auto own = registry.view<ECS::Components::Transform, ECS::Components::Building,
-                                 ECS::Components::Identity, ECS::Components::Owner>();
+        // A shelter is a building or a unit with a Garrison component: a
+        // transport ship or a ram. The old code only searched buildings, so a
+        // Garrison order could never board a ship.
+        auto own = registry.view<ECS::Components::Transform, ECS::Components::Garrison,
+                                 ECS::Components::Owner>();
         for (auto b : own) {
             if (own.get<ECS::Components::Owner>(b).player_id != Core::LocalPlayer()) continue;
-            const auto* info = ConfigManager::Get().GetUnitInterface(
-                own.get<ECS::Components::Identity>(b).unit_id);
-            const float reach = (info && info->footprint > 0)
-                              ? static_cast<float>(info->footprint) * 0.5f + 0.25f : 0.75f;
+            const auto* site = registry.try_get<ECS::Components::Building>(b);
+            if (site != nullptr && site->state != ECS::Components::BuildingState::Complete) continue;
+            float reach = 0.75f;
+            if (const auto* id = registry.try_get<ECS::Components::Identity>(b)) {
+                const auto* info = ConfigManager::Get().GetUnitInterface(id->unit_id);
+                if (info && info->footprint > 0) reach = info->footprint * 0.5f + 0.25f;
+            }
             const auto& p = own.get<ECS::Components::Transform>(b).position;
             if (std::abs(p.x.ToFloat() - x) <= reach && std::abs(p.y.ToFloat() - y) <= reach) {
                 return b;
@@ -344,6 +716,17 @@ void InputManager::NextIdleVillager(ECS::Simulation& sim, Rendering::Renderer& r
         }
         idle.push_back(e);
     }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OpenAokHD", "IDLE VILLAGER count=%zu", idle.size());
+#endif
+    if (idle.empty()) {
+        // No strictly idle villager: cycle every villager instead of doing
+        // nothing, so the button always finds someone.
+        for (auto e : workers) {
+            if (workers.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+            idle.push_back(e);
+        }
+    }
     if (idle.empty()) return;
     std::sort(idle.begin(), idle.end());
     auto next = std::upper_bound(idle.begin(), idle.end(), last_idle);
@@ -390,6 +773,16 @@ void InputManager::NextIdleMilitary(ECS::Simulation& sim, Rendering::Renderer& r
         }
         idle.push_back(e);
     }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OpenAokHD", "IDLE MILITARY count=%zu", idle.size());
+#endif
+    if (idle.empty()) {
+        for (auto e : fighters) {
+            if (fighters.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+            if (registry.any_of<ECS::Components::Worker, ECS::Components::Building>(e)) continue;
+            idle.push_back(e);
+        }
+    }
     if (idle.empty()) return;
     std::sort(idle.begin(), idle.end());
     auto next = std::upper_bound(idle.begin(), idle.end(), last_idle_military);
@@ -411,8 +804,10 @@ void InputManager::GoToBuilding(ECS::Simulation& sim, Rendering::Renderer& rende
                                    ECS::Components::Owner, ECS::Components::Transform>();
     for (auto e : buildings) {
         if (buildings.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
-        const auto* ui = cfg.GetUnitInterface(buildings.get<ECS::Components::Identity>(e).unit_id);
-        if (ui == nullptr || ui->name != name) continue;
+        const int unit_id = buildings.get<ECS::Components::Identity>(e).unit_id;
+        const auto* ui = cfg.GetUnitInterface(unit_id);
+        const bool town_center = std::string(name) == "Town Center" && unit_id == 109;
+        if (!town_center && (ui == nullptr || ui->name != name)) continue;
         if (!registry.all_of<ECS::Components::Selectable>(e)) continue;
         found.push_back(e);
     }
@@ -490,6 +885,44 @@ void InputManager::AssignGroup(ECS::Simulation& sim, int group) {
         } else if (s.group == group) {
             s.group = 0;
         }
+    }
+}
+
+void InputManager::CancelGroup(ECS::Simulation& sim, int group) {
+    auto& registry = sim.GetRegistry();
+    auto sel = registry.view<ECS::Components::Selectable, ECS::Components::Owner>();
+    for (auto e : sel) {
+        auto& s = sel.get<ECS::Components::Selectable>(e);
+        if (s.group == group &&
+            sel.get<ECS::Components::Owner>(e).player_id == Core::LocalPlayer()) {
+            s.group = 0;
+        }
+    }
+}
+
+int InputManager::SelectedGroup(ECS::Simulation& sim) const {
+    auto& registry = sim.GetRegistry();
+    auto view = registry.view<ECS::Components::Selectable, ECS::Components::Owner>();
+    int group = 0;
+    for (auto e : view) {
+        const auto& sel = view.get<ECS::Components::Selectable>(e);
+        if (!sel.is_selected || view.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+        if (sel.group <= 0) return 0;
+        if (group == 0) group = sel.group;
+        else if (group != sel.group) return 0;
+    }
+    return group;
+}
+
+void InputManager::SyncGroupEdit(ECS::Simulation& sim) {
+    if (group_edit <= 0) return;
+    auto& registry = sim.GetRegistry();
+    auto view = registry.view<ECS::Components::Selectable, ECS::Components::Owner>();
+    for (auto e : view) {
+        auto& sel = view.get<ECS::Components::Selectable>(e);
+        if (view.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+        if (sel.group == group_edit && !sel.is_selected) sel.group = 0;
+        if (sel.is_selected) sel.group = group_edit;
     }
 }
 
@@ -623,7 +1056,7 @@ bool InputManager::HandleHotkey(const SDL_KeyboardEvent& key, ECS::Simulation& s
     // The selection's own buttons first: a key means one thing per group, and
     // the grid on show says which group is in force -- B is the economic build
     // menu among a villager's commands and the Barracks inside that menu.
-    Rendering::UIRenderer::Command commands[Rendering::UIRenderer::kCommandSlots];
+    Rendering::UIRenderer::Command commands[Rendering::UIRenderer::kCommandSlots]{};
     const int count = Rendering::UIRenderer::BuildCommands(
         sim, last_win_w, last_win_h, commands, Rendering::UIRenderer::kCommandSlots);
     for (int i = 0; i < count; ++i) {
@@ -639,6 +1072,18 @@ bool InputManager::HandleHotkey(const SDL_KeyboardEvent& key, ECS::Simulation& s
         Rendering::UIRenderer::Command remove;
         remove.kind = Rendering::UIRenderer::CommandKind::Delete;
         RunCommand(sim, remove, 1);
+        return true;
+    }
+    // The minimap idle zone's touch sends these directly.
+    if ((mod & (KMOD_CTRL | KMOD_ALT)) == 0) {
+        if (sym == SDLK_PERIOD) { NextIdleVillager(sim, renderer); return true; }
+        if (sym == SDLK_COMMA) { NextIdleMilitary(sim, renderer); return true; }
+    }
+    // H is the town-centre key even when the dat's hotkey table leaves it
+    // out; a selected unit's own H command has already been handled above.
+    if ((mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT)) == 0 &&
+        (sym == SDLK_h)) {
+        GoToBuilding(sim, renderer, "Town Center");
         return true;
     }
     const int item = Hotkeys::ItemOf(key, Hotkeys::kGameCommands);
@@ -1078,12 +1523,18 @@ void InputManager::Update(Rendering::Renderer& renderer, float dt_seconds, int w
 
     // Edge scrolling wants a mouse: a finger leaves the pointer where it
     // lifted, which may well be on an edge.
-    if (mouse_in_window && HAL::Touch::MouseAttached()) {
-        const int edge = 15;
-        if (current_mouse_x <= edge) cx -= pan_speed;
-        if (current_mouse_x >= win_w - edge) cx += pan_speed;
-        if (current_mouse_y <= edge) cy -= pan_speed;
-        if (current_mouse_y >= win_h - edge) cy += pan_speed;
+    if (mouse_in_window) {
+        float edge_x = current_mouse_x;
+        float edge_y = current_mouse_y;
+        const bool simulated = HAL::Touch::SimulatedMouseActive();
+        if (simulated) HAL::Touch::SimulatedCursor(edge_x, edge_y);
+        if (HAL::Touch::MouseAttached() || simulated) {
+            const int edge = 15;
+            if (edge_x <= edge) cx -= pan_speed;
+            if (edge_x >= win_w - edge) cx += pan_speed;
+            if (edge_y <= edge) cy -= pan_speed;
+            if (edge_y >= win_h - edge) cy += pan_speed;
+        }
     }
 
     // The controller's right stick scrolls as the arrow keys do, as far as it
@@ -1205,6 +1656,18 @@ void InputManager::RunCommand(ECS::Simulation& sim, const Rendering::UIRenderer:
         break;
     }
     case Rendering::UIRenderer::Action::SetStance:
+    case Rendering::UIRenderer::Action::FindTownCenter:
+        if (g_active_renderer != nullptr) GoToBuilding(sim, *g_active_renderer, "Town Center");
+        break;
+    case Rendering::UIRenderer::Action::IdleVillager:
+        if (g_active_renderer != nullptr) NextIdleVillager(sim, *g_active_renderer);
+        break;
+    case Rendering::UIRenderer::Action::IdleMilitary:
+        if (g_active_renderer != nullptr) NextIdleMilitary(sim, *g_active_renderer);
+        break;
+    case Rendering::UIRenderer::Action::AttackGround:
+        pending_order = PendingOrder::AttackGround;
+        break;
     case Rendering::UIRenderer::Action::Stop: {
         // Applies to every selected unit of the player's.
         auto picked = registry.view<ECS::Components::Selectable,
@@ -1268,6 +1731,16 @@ void InputManager::RunCommand(ECS::Simulation& sim, const Rendering::UIRenderer:
     case Rendering::UIRenderer::Action::Convert:
         pending_order = PendingOrder::Convert;
         break;
+    case Rendering::UIRenderer::Action::DropRelic: {
+        auto picked = registry.view<ECS::Components::Selectable, ECS::Components::Owner>();
+        for (auto e : picked) {
+            if (!picked.get<ECS::Components::Selectable>(e).is_selected) continue;
+            if (picked.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+            if (!registry.all_of<ECS::Components::RelicBearer>(e)) continue;
+            CommandQueue::Get().PushCommand(Core::DropRelicCommand{e, Core::LocalPlayer()});
+        }
+        break;
+    }
     case Rendering::UIRenderer::Action::Heal:
         pending_order = PendingOrder::Heal;
         break;
@@ -1335,11 +1808,38 @@ void InputManager::RunCommand(ECS::Simulation& sim, const Rendering::UIRenderer:
     }
 }
 
+void InputManager::ResetDrag() {
+    is_dragging = false;
+    wall_drag = false;
+    minimap_dragging = false;
+    overview_pressed = false;
+}
+
+void InputManager::Cancel() {
+    is_dragging = false;
+    wall_drag = false;
+    minimap_dragging = false;
+    overview_pressed = false;
+    pending_order = PendingOrder::None;
+    if (placing_building) {
+        placing_building = false;
+        building_to_place = -1;
+        Rendering::UIRenderer::CloseBuildMenu();
+    }
+}
+
 int InputManager::SelectionLimit() {
     return Core::Profile::Current().no_selection_limit ? std::numeric_limits<int>::max() : kOriginalSelectionLimit;
 }
 
 void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Rendering::Renderer& renderer) {
+    g_active_renderer = &renderer;
+#ifdef __ANDROID__
+    if (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP) {
+        __android_log_print(ANDROID_LOG_INFO, "OpenAokHD", "MOUSE type=%d btn=%d x=%d y=%d",
+                            event.type, event.button.button, event.button.x, event.button.y);
+    }
+#endif
     auto& registry = sim.GetRegistry();
     // The current frame size: Update keeps it too, but is skipped while the
     // camera is held still.
@@ -1417,7 +1917,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
         // down, as the hotkeys bind them (by default the Town Center and the
         // next idle villager).
         const bool up = event.wheel.y > 0;
-        if ((SDL_GetModState() & KMOD_CTRL) != 0) {
+        if ((ActiveMods() & KMOD_CTRL) != 0) {
             HandleMouseKey(up ? Hotkeys::kWheelUp : Hotkeys::kWheelDown, sim, renderer);
         } else {
             const bool over_map = mouse_in_window && !Rendering::UIRenderer::OverInterface(
@@ -1431,10 +1931,113 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
         HandleMouseKey(Hotkeys::kMiddleButton, sim, renderer);
     }
     else if (event.type == SDL_MOUSEBUTTONDOWN) {
+        // Any fresh press cancels a selection box left behind by a touch
+        // whose release never arrived.
+        if (is_dragging) is_dragging = false;
         float ax = static_cast<float>(event.button.x) / zoom;
         float ay = static_cast<float>(event.button.y) / zoom;
 
+        // A click on one of the multi-selection portrait cards selects
+        // exactly that unit or building. It works with either mouse button:
+        // the world-button toggle must not make the cards dead.
+        {
+            Rendering::UIRenderer::SelectionCard cards[
+                Rendering::UIRenderer::kMaxSelectionCards];
+            const auto panel = Rendering::UIRenderer::PanelSpace(last_win_w, last_win_h);
+            int card_x = 0, card_y = 0;
+            panel.ToSpace(event.button.x, event.button.y, card_x, card_y);
+            const SDL_Rect nav = Rendering::UIRenderer::SelectionNavRect(panel.w, last_win_h);
+            if (nav.w > 0 && card_x >= nav.x && card_x < nav.x + nav.w &&
+                card_y >= nav.y && card_y < nav.y + nav.h) {
+                const int delta = card_x < nav.x + nav.w / 2 ? -1 : 1;
+                Rendering::UIRenderer::NextSelectionPage(sim, panel.w, last_win_h, delta);
+                return;
+            }
+            const int card_count = Rendering::UIRenderer::BuildSelectionCards(
+                sim, panel.w, last_win_h, cards,
+                Rendering::UIRenderer::kMaxSelectionCards);
+            for (int i = 0; i < card_count; ++i) {
+                const SDL_Rect& r = cards[i].rect;
+                // A little slack makes the 36px portraits comfortable to hit.
+                if (card_x < r.x - 2 || card_x >= r.x + r.w + 2 ||
+                    card_y < r.y - 2 || card_y >= r.y + r.h + 2) continue;
+                auto selectable = sim.GetRegistry()
+                                      .view<ECS::Components::Selectable>();
+                for (auto e : selectable) {
+                    selectable.get<ECS::Components::Selectable>(e).is_selected =
+                        (e == cards[i].unit);
+                }
+                Audio::Voices::Selected(sim.GetRegistry(), Core::LocalPlayer());
+                return;
+            }
+        }
+
         if (event.button.button == SDL_BUTTON_LEFT) {
+            // A finger on the mini-map starts a camera drag here, before the
+            // world-button conversion can turn it into a unit order. The
+            // motion events then follow the same MinimapJump path.
+            {
+                const auto panel_mm = Rendering::UIRenderer::PanelSpace(last_win_w, last_win_h);
+                int mmx = 0, mmy = 0;
+                panel_mm.ToSpace(event.button.x, event.button.y, mmx, mmy);
+                const SDL_FRect well =
+                    Rendering::UIRenderer::MinimapRect(panel_mm.w, last_win_h);
+                if (mmx >= well.x && mmx < well.x + well.w &&
+                    mmy >= well.y && mmy < well.y + well.h) {
+                    minimap_dragging = true;
+                    MinimapJump(renderer, sim, event.button.x, event.button.y);
+                    return;
+                }
+            }
+            // A handheld may deliver a touch as a mouse click, bypassing
+            // hal/Touch's gesture layer. In right-button mode a left mouse
+            // click on the world is an order, not a selection.
+            int pressed_group = -1;
+            for (int g = 0; Core::Profile::Current().show_groups && g < 8; ++g) {
+                const SDL_Rect r = Rendering::UIRenderer::GroupButtonRect(last_win_w, last_win_h, g);
+                if (event.button.x >= r.x && event.button.x < r.x + r.w &&
+                    event.button.y >= r.y && event.button.y < r.y + r.h) {
+                    pressed_group = g;
+                    break;
+                }
+            }
+            if (pressed_group >= 0) {
+                group_pressed = pressed_group;
+                group_pressed_at = SDL_GetTicks();
+                return;
+            }
+            const SDL_Rect shift_button =
+                Rendering::UIRenderer::ShiftButtonRect(last_win_w, last_win_h);
+            if (event.button.x >= shift_button.x &&
+                event.button.x < shift_button.x + shift_button.w &&
+                event.button.y >= shift_button.y &&
+                event.button.y < shift_button.y + shift_button.h) {
+                if (!HAL::Touch::ShiftHeld()) {
+                    const int g = SelectedGroup(sim);
+                    HAL::Touch::ToggleShift();
+                    group_edit = g;
+                    GroupTrace("shift-on", group_edit);
+                    SyncGroupEdit(sim);
+                } else {
+                    HAL::Touch::ToggleShift();
+                    GroupTrace("shift-off", group_edit);
+                    group_edit = 0;
+                }
+                return;
+            }
+            const SDL_Rect mode_button =
+                Rendering::UIRenderer::MouseModeButtonRect(last_win_w, last_win_h);
+            const bool on_mode_button = event.button.x >= mode_button.x &&
+                                        event.button.x < mode_button.x + mode_button.w &&
+                                        event.button.y >= mode_button.y &&
+                                        event.button.y < mode_button.y + mode_button.h;
+            // Minimap buttons must be handled before the right-button world
+            // conversion; the minimap's transparent margin is not UI to
+            // OverInterface, so that conversion used to eat them.
+            if (MinimapButtonClick(sim, renderer, static_cast<float>(event.button.x),
+                                   static_cast<float>(event.button.y))) {
+                return;
+            }
             int mx = event.button.x;
             int my = event.button.y;
             // The interface's parts each at their own size: the click in the
@@ -1444,76 +2047,30 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
             int tx = 0, ty = 0, px = 0, py = 0;
             top.ToSpace(mx, my, tx, ty);
             panel.ToSpace(mx, my, px, py);
+            // The interface is on the Thor's deck: nothing of it is here.
+            if (Thor::Dual()) tx = ty = px = py = -100000;
 
+            // The touch mouse-mode badge, left of the unit card. It is drawn
+            // in screen space, so it is hit in screen space too.
+            {
+                const SDL_Rect mode = Rendering::UIRenderer::MouseModeButtonRect(last_win_w, last_win_h);
+                if (mx >= mode.x && mx < mode.x + mode.w && my >= mode.y &&
+                    my < mode.y + mode.h) {
+                    // A toggle: on, ground right-clicks attack-move; off,
+                    // they move normally.
+                    attack_move_mode = !attack_move_mode;
+                    HAL::Touch::SetAttackMoveMode(attack_move_mode);
+                    return;
+                }
+            }
             // The top bar's buttons, and those round the mini-map.
             if (const int bar = Rendering::UIRenderer::BarButtonAt(top.w, tx, ty);
                 bar >= 0) {
                 Rendering::UIRenderer::RequestDialog(bar);
                 return;
             }
-            if (const int mm = Rendering::UIRenderer::MinimapButtonAt(panel.w, px, py);
-                mm >= 0) {
-                if (mm == Rendering::kSignalAllies) {
-                    pending_order = PendingOrder::Flare;
-                } else if (Rendering::UIRenderer::ActivateMinimapButton(mm)) {
-                    NextIdleVillager(sim, renderer);
-                }
-                return;
-            }
-
-            // A card in a selected group: clicking one narrows the selection to
-            // it; with Shift it leaves the group instead; with Ctrl the group
-            // narrows to every unit of its kind.
-            {
-                Rendering::UIRenderer::SelectionCard cards[Rendering::UIRenderer::kMaxSelectionCards];
-                const int shown = Rendering::UIRenderer::BuildSelectionCards(
-                    sim, panel.w, last_win_h, cards, Rendering::UIRenderer::kMaxSelectionCards);
-                // Topmost card first: a card overlaps the one to its right.
-                for (int i = 0; i < shown; ++i) {
-                    const SDL_Rect& r = cards[i].rect;
-                    if (px < r.x || px >= r.x + r.w || py < r.y || py >= r.y + r.h) continue;
-                    const SDL_Keymod mods = SDL_GetModState();
-                    const entt::entity picked = cards[i].unit;
-                    const auto* kind = registry.try_get<ECS::Components::Identity>(picked);
-                    auto sel = registry.view<ECS::Components::Selectable>();
-                    for (auto e : sel) {
-                        auto& s = sel.get<ECS::Components::Selectable>(e);
-                        if (!s.is_selected) continue;
-                        if (mods & KMOD_SHIFT) {
-                            if (e == picked) s.is_selected = false;
-                        } else if (mods & KMOD_CTRL) {
-                            const auto* id = registry.try_get<ECS::Components::Identity>(e);
-                            s.is_selected = kind != nullptr && id != nullptr &&
-                                            id->unit_id == kind->unit_id;
-                        } else {
-                            s.is_selected = e == picked;
-                        }
-                    }
-                    Audio::Voices::Selected(registry, Core::LocalPlayer());
-                    return;
-                }
-            }
-
-            // The minimap owns the click if the cursor is over its well. The
-            // well and the projection both come from the renderer.
-            const SDL_FRect well = Rendering::UIRenderer::MinimapRect(panel.w, last_win_h);
-            if (px >= well.x && px < well.x + well.w &&
-                py >= well.y && py < well.y + well.h) {
-                // A flare can be pointed on the mini-map as well as the world.
-                float gx = 0.0f, gy = 0.0f;
-                if (pending_order == PendingOrder::Flare &&
-                    Rendering::UIRenderer::MinimapUnproject(well, static_cast<float>(px),
-                                                            static_cast<float>(py),
-                                                            sim.GetGrid().GetWidth(),
-                                                            sim.GetGrid().GetHeight(), gx, gy)) {
-                    GivePendingOrder(sim, gx, gy);
-                    return;
-                }
-                minimap_dragging = true;
-                MinimapJump(renderer, sim, mx, my);
-                return; // Consume event
-            }
-
+            if (MinimapButtonClick(sim, renderer, static_cast<float>(event.button.x),
+                                   static_cast<float>(event.button.y))) return;
             // A unit in a building's queue: clicking it takes it back out, with
             // a full refund. Hit-tested against the very slots the panel drew.
             {
@@ -1535,7 +2092,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
             }
 
             // Command buttons, hit-tested against the very list the panel drew.
-            Rendering::UIRenderer::Command commands[Rendering::UIRenderer::kCommandSlots];
+            Rendering::UIRenderer::Command commands[Rendering::UIRenderer::kCommandSlots]{};
             const int command_count = Rendering::UIRenderer::BuildCommands(
                 sim, panel.w, last_win_h, commands,
                 Rendering::UIRenderer::kCommandSlots);
@@ -1544,7 +2101,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                 if (px < cmd.rect.x || px >= cmd.rect.x + cmd.rect.w) continue;
                 if (py < cmd.rect.y || py >= cmd.rect.y + cmd.rect.h) continue;
                 // Shift asks for five.
-                RunCommand(sim, cmd, (SDL_GetModState() & KMOD_SHIFT) ? 5 : 1);
+                RunCommand(sim, cmd, (ActiveMods() & KMOD_SHIFT) ? 5 : 1);
                 return; // Consume, whether or not the button could be used
             }
 
@@ -1605,7 +2162,12 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                     ordered = true;
                 }
                 if (ordered) Audio::Voices::Placed(registry, building_to_place, Core::LocalPlayer());
-                placing_building = false;
+                // The build menu closes as the foundation is placed, so the
+                // villagers' command window is back at once. Sticky Shift
+                // keeps only the placement cursor alive for the next one.
+                Rendering::UIRenderer::CloseBuildMenu();
+                if (!HAL::Touch::ShiftHeld()) placing_building = false;
+                just_placed = true;
                 return;
             }
 
@@ -1619,11 +2181,15 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                 return;
             }
 
+            // A new press never inherits an old drag whose release was lost.
+            is_dragging = false;
             is_dragging = true;
             drag_start_x = static_cast<int>(ax);
             drag_start_y = static_cast<int>(ay);
             drag_screen_x = event.button.x;
             drag_screen_y = event.button.y;
+            current_mouse_x = event.button.x;
+            current_mouse_y = event.button.y;
         }
         else if (event.button.button == SDL_BUTTON_RIGHT) {
             auto wc = Rendering::Ground::Pick(sim.GetGrid(), ax + cam_x, ay + cam_y);
@@ -1637,6 +2203,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                 float gx = 0.0f, gy = 0.0f;
                 int px = 0, py = 0;
                 panel.ToSpace(event.button.x, event.button.y, px, py);
+                if (Thor::Dual()) px = py = -100000;
                 if (px >= well.x && px < well.x + well.w && py >= well.y && py < well.y + well.h &&
                     Rendering::UIRenderer::MinimapUnproject(well, static_cast<float>(px),
                                                             static_cast<float>(py),
@@ -1646,9 +2213,14 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                     on_minimap = true;
                 }
             }
+            // A minimap click is a view jump, never an order to the units.
+            if (on_minimap) {
+                LookAt(renderer, wc.first, wc.second);
+                return;
+            }
             // Otherwise orders are given to the world, not through the panel art.
-            if (!on_minimap && Rendering::UIRenderer::OverInterface(last_win_w, last_win_h,
-                                                                    event.button.x, event.button.y)) {
+            if (Rendering::UIRenderer::OverInterface(last_win_w, last_win_h,
+                                                     event.button.x, event.button.y)) {
                 return;
             }
             // A standing order waiting for its target takes a right-click too.
@@ -1777,7 +2349,8 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                         continue;
                     }
                     CommandQueue::Get().PushCommand(BuildCommand{
-                        member, site_unit, at.x.ToInt(), at.y.ToInt(), Core::LocalPlayer()});
+                        member, -2 - static_cast<int>(entt::to_integral(resume)),
+                        0, 0, Core::LocalPlayer()});
                     if (first == entt::null) first = member;
                 }
                 if (first != entt::null) {
@@ -1819,9 +2392,13 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                         if (!picked.get<ECS::Components::Selectable>(e).is_selected) continue;
                         if (picked.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
                         if (registry.all_of<ECS::Components::Building>(e)) continue;
-                        if (shelter && ECS::Garrisons::Accepts(registry, own, e)) {
+                        const bool can_drop = ECS::DropSites::Takes(registry, e, own);
+                        // A phone has no Alt: soldiers go in on a plain
+                        // right-click. Workers carrying something still drop
+                        // it off first.
+                        if ((shelter || !can_drop) && ECS::Garrisons::Accepts(registry, own, e)) {
                             CommandQueue::Get().PushCommand(GarrisonCommand{e, own, Core::LocalPlayer()});
-                        } else if (ECS::DropSites::Takes(registry, e, own)) {
+                        } else if (can_drop) {
                             CommandQueue::Get().PushCommand(DropOffCommand{e, own, Core::LocalPlayer()});
                         } else {
                             rest.push_back(e);
@@ -1871,7 +2448,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                         const auto* info = building ? ConfigManager::Get().GetUnitInterface(
                             hurt.get<ECS::Components::Identity>(h).unit_id) : nullptr;
                         const float reach = (info && info->footprint > 0)
-                            ? static_cast<float>(info->footprint) * 0.5f : kPickRadius;
+                            ? static_cast<float>(info->footprint) * 0.75f + 0.5f : kPickRadius;
                         if (near_click(hurt.get<ECS::Components::Transform>(h), reach)) {
                             mend = h;
                             break;
@@ -1901,7 +2478,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                         const auto* info = building ? ConfigManager::Get().GetUnitInterface(
                             things.get<ECS::Components::Identity>(t).unit_id) : nullptr;
                         const float reach = (info && info->footprint > 0)
-                            ? static_cast<float>(info->footprint) * 0.5f : kPickRadius;
+                            ? static_cast<float>(info->footprint) * 0.75f + 0.5f : kPickRadius;
                         if (!near_click(at, reach)) continue;
                         if (ECS::Relics::CanFetch(registry, e, t) ||
                             ECS::Relics::CanDeposit(registry, e, t)) {
@@ -1930,7 +2507,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                         const auto* info = ConfigManager::Get().GetUnitInterface(
                             sites.get<ECS::Components::Identity>(b).unit_id);
                         const float reach = (info && info->footprint > 0)
-                            ? static_cast<float>(info->footprint) * 0.5f : kPickRadius;
+                            ? static_cast<float>(info->footprint) * 0.75f + 0.5f : kPickRadius;
                         if (!near_click(sites.get<ECS::Components::Transform>(b), reach)) continue;
                         if (!ECS::Trade::CanTrade(registry, e, b)) continue;
                         CommandQueue::Get().PushCommand(TradeCommand{e, b, Core::LocalPlayer()});
@@ -1951,7 +2528,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                 for (auto s : ships) {
                     if (ships.get<ECS::Components::Owner>(s).player_id != Core::LocalPlayer()) continue;
                     if (!ECS::Garrisons::IsTransport(registry, s)) continue;
-                    if (near_click(ships.get<ECS::Components::Transform>(s), kPickRadius)) {
+                    if (near_click(ships.get<ECS::Components::Transform>(s), kPickRadius * 2.0f)) {
                         shelter = s;
                         break;
                     }
@@ -1995,6 +2572,12 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
             {
                 float nearest_heal = pick_reach;
                 for (auto h : hp_view) {
+                    if (const auto* rid = registry.try_get<ECS::Components::Identity>(h);
+                        rid != nullptr && rid->unit_id >= 0) {
+                        const auto& ru = Core::Rules::Get().units;
+                        if (rid->unit_id >= 0 && rid->unit_id < static_cast<int>(ru.size()) &&
+                            ru[rid->unit_id].valid && ru[rid->unit_id].cls == 42) continue;
+                    }
                     const auto* owner = registry.try_get<ECS::Components::Owner>(h);
                     if (owner == nullptr || owner->player_id != Core::LocalPlayer()) continue;
                     if (registry.all_of<ECS::Components::Building>(h)) continue;
@@ -2005,6 +2588,27 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                     const float dy = click_y - t.position.y.ToFloat();
                     const float d2 = dx * dx + dy * dy;
                     if (d2 <= nearest_heal) { nearest_heal = d2; target_heal = h; }
+                }
+            }
+
+            // With attack-move switched on, a ground right-click sends
+            // combat units at the nearest enemy near the clicked point;
+            // everyone else still marches there.
+            if (attack_move_mode && !registry.valid(target_enemy)) {
+                float nearest = 12.0f * 12.0f;
+                auto enemies = registry.view<ECS::Components::Transform,
+                                              ECS::Components::Health>();
+                for (auto h : enemies) {
+                    const auto* owner = registry.try_get<ECS::Components::Owner>(h);
+                    if (owner == nullptr || owner->player_id == Core::LocalPlayer() ||
+                        owner->player_id == Core::PLAYER_GAIA) continue;
+                    if (ECS::Diplomacy::StanceOf(registry, Core::LocalPlayer(), owner->player_id) ==
+                        ECS::Diplomacy::Stance::Ally) continue;
+                    const auto& t = enemies.get<ECS::Components::Transform>(h);
+                    const float dx = click_x - t.position.x.ToFloat();
+                    const float dy = click_y - t.position.y.ToFloat();
+                    const float d2 = dx * dx + dy * dy;
+                    if (d2 < nearest) { nearest = d2; target_enemy = h; }
                 }
             }
 
@@ -2025,6 +2629,14 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                 // otherwise it takes a right-click as its rally point: where
                 // the units it trains go, or what villagers it trains start on.
                 if (registry.all_of<ECS::Components::Building>(e)) {
+                    // Only a building that trains troops owns a rally point.
+                    static constexpr int kRally[] = {12, 45, 49, 82, 84, 87, 101, 104, 109};
+                    const auto* rally_id = registry.try_get<ECS::Components::Identity>(e);
+                    bool may_rally = false;
+                    if (rally_id != nullptr) {
+                        for (int id : kRally) may_rally = may_rally || id == rally_id->unit_id;
+                    }
+                    if (!may_rally) continue;
                     const auto* theirs = registry.valid(target_enemy)
                                              ? registry.try_get<ECS::Components::Owner>(target_enemy) : nullptr;
                     const bool foe = theirs == nullptr || theirs->player_id == Core::PLAYER_GAIA ||
@@ -2037,11 +2649,9 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                             CommandQueue::Get().PushCommand(AttackCommand{e, target_enemy, Core::LocalPlayer()});
                             Rendering::EntityRenderer::Flash(registry, target_enemy, true);
                         }
-                    } else {
-                        CommandQueue::Get().PushCommand(RallyCommand{
-                            e, Fixed32(click_x), Fixed32(click_y), target_res,
-                            Core::LocalPlayer()});
                     }
+                    // A building's rally point is set only from its command
+                    // grid's gather-point button, never by a plain right-click.
                     continue;
                 }
                 
@@ -2056,7 +2666,9 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                     }
                     CommandQueue::Get().PushCommand(BuildCommand{
                         e, building_to_place, px, py, Core::LocalPlayer()});
-                    placing_building = false; // Turn off placement after issuing order
+                    Rendering::UIRenderer::CloseBuildMenu();
+                    if (!HAL::Touch::ShiftHeld()) placing_building = false;
+                    just_placed = true;
                     wall_drag = false;
                 } else if (registry.valid(target_res) && registry.any_of<ECS::Components::Worker>(e)) {
                     // A villager gathers what is there: an animal is hunted,
@@ -2111,7 +2723,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                 Rendering::EntityRenderer::AddMoveMarker(static_cast<float>(wc.first),
                                                          static_cast<float>(wc.second));
             }
-            if (!marchers.empty() && (SDL_GetModState() & KMOD_SHIFT)) {
+            if (!marchers.empty() && (ActiveMods() & KMOD_SHIFT)) {
                 // Shift: a waypoint, after wherever they are going now.
                 CommandQueue::Get().PushCommand(WaypointCommand{
                     marchers, Fixed32(static_cast<float>(wc.first)),
@@ -2165,8 +2777,29 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
             }
             return;
         }
+        if (event.button.button == SDL_BUTTON_LEFT && group_pressed >= 0) {
+            const int g = group_pressed;
+            group_pressed = -1;
+            const bool held = SDL_GetTicks() - group_pressed_at >= 350;
+            if (held) {
+                GroupTrace("long-press", g + 1);
+                if (last_long_group == g + 1) {
+                    CancelGroup(sim, g + 1);
+                    last_long_group = -1;
+                } else {
+                    AssignGroup(sim, g + 1);
+                    last_long_group = g + 1;
+                }
+            } else {
+                last_long_group = -1;
+                SelectGroup(sim, g + 1, false, renderer);
+            }
+            return;
+        }
         if (event.button.button == SDL_BUTTON_LEFT && is_dragging) {
             is_dragging = false;
+            current_mouse_x = event.button.x;
+            current_mouse_y = event.button.y;
             const int limit = SelectionLimit();
             float dex = static_cast<float>(event.button.x) / zoom;
             float dey = static_cast<float>(event.button.y) / zoom;
@@ -2230,7 +2863,7 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                     ECS::Vision::Shows(registry, Core::LocalPlayer(), art)) {
                     best = art;
                 }
-                const SDL_Keymod mods = SDL_GetModState();
+                const SDL_Keymod mods = ActiveMods();
                 const bool adding = (mods & (KMOD_CTRL | KMOD_SHIFT | KMOD_GUI)) != 0;
                 auto own = [&](entt::entity e) {
                     const auto* o = registry.try_get<ECS::Components::Owner>(e);
@@ -2283,20 +2916,29 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                     } else if (count < limit) {
                         picked.is_selected = true;
                     }
-                } else {
+                } else if (best != entt::null) {
                     for (auto e : view) {
                         view.get<ECS::Components::Selectable>(e).is_selected = (e == best);
                     }
+                } else if (event.button.button == SDL_BUTTON_LEFT) {
+                    // A left click on open ground clears the selection, as the
+                    // original PC mouse controls do.
+                    for (auto e : view) {
+                        view.get<ECS::Components::Selectable>(e).is_selected = false;
+                    }
                 }
+                SyncGroupEdit(sim);
                 Audio::Voices::Selected(registry, Core::LocalPlayer());
             } else {
                 // A box takes the player's own units, and its buildings only
                 // when it caught no units at all. Ctrl or Shift adds to what
                 // is already selected, up to the selection limit.
-                const SDL_Keymod mods = SDL_GetModState();
+                const SDL_Keymod mods = ActiveMods();
                 const bool adding = (mods & (KMOD_CTRL | KMOD_SHIFT | KMOD_GUI)) != 0;
                 std::vector<entt::entity> units, buildings;
                 for (auto e : view) {
+                    // Buildings are selected by clicking, never by a box.
+                    if (registry.all_of<ECS::Components::Building>(e)) continue;
                     // Scenery is never swept up by a box; the player's own
                     // sheep and turkeys are.
                     if (view.get<ECS::Components::Selectable>(e).priority <= 0 &&
@@ -2312,10 +2954,35 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                     const float asy = sp.y - cam_y -
                         Rendering::Ground::HeightPx(sim.GetGrid(), t.position.x.ToFloat(),
                                                     t.position.y.ToFloat());
-                    if (asx < x1 || asx > x2 || asy < y1 || asy > y2) continue;
+                    bool inside = asx >= x1 && asx <= x2 && asy >= y1 && asy <= y2;
+                    if (!inside && registry.all_of<ECS::Components::Building>(e)) {
+                        // A building is boxed when its whole footprint's screen
+                        // bounds overlap the box; the old corner-only test
+                        // missed large buildings and boxes lying inside them.
+                        const auto* id = registry.try_get<ECS::Components::Identity>(e);
+                        if (id != nullptr) {
+                            const auto b = ECS::Buildings::FootprintBounds(t.position, id->unit_id);
+                            const float xs[] = {b.min_x.ToFloat(), b.max_x.ToFloat()};
+                            const float ys[] = {b.min_y.ToFloat(), b.max_y.ToFloat()};
+                            float lo_x = 1e9f, hi_x = -1e9f, lo_y = 1e9f, hi_y = -1e9f;
+                            for (float wx : xs) {
+                                for (float wy : ys) {
+                                    auto c = IsometricMath::WorldToScreen(Fixed32(wx), Fixed32(wy));
+                                    const float cx = c.x - cam_x;
+                                    const float cy = c.y - cam_y;
+                                    lo_x = std::min(lo_x, cx); hi_x = std::max(hi_x, cx);
+                                    lo_y = std::min(lo_y, cy); hi_y = std::max(hi_y, cy);
+                                }
+                            }
+                            inside = hi_x >= x1 && lo_x <= x2 && hi_y >= y1 && lo_y <= y2;
+                        }
+                    }
+                    if (!inside) continue;
                     (registry.all_of<ECS::Components::Building>(e) ? buildings : units).push_back(e);
                 }
-                const auto& caught = units.empty() ? buildings : units;
+                std::vector<entt::entity> caught = units;
+                caught.insert(caught.end(), buildings.begin(), buildings.end());
+                if (caught.empty()) HAL::Touch::ReleaseButtons();
                 int count = 0;
                 for (auto e : view) {
                     auto& sel = view.get<ECS::Components::Selectable>(e);
@@ -2330,7 +2997,11 @@ void InputManager::ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Re
                     sel.is_selected = true;
                     ++count;
                 }
+                SyncGroupEdit(sim);
                 Audio::Voices::Selected(registry, Core::LocalPlayer());
+                // A box is a selection step, not the whole action: leave the
+                // world button on the right so the next tap moves/gathers.
+                HAL::Touch::UseRightButton();
             }
         }
     }

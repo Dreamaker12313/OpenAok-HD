@@ -51,6 +51,11 @@ void DrawBackground(SDL_Renderer* r, const Theme& theme);
 void DrawBackgroundIn(SDL_Renderer* r, const Theme& theme, const SDL_Rect& rect);
 // The background, darkened by the screen's shade, inside a rectangle.
 void DrawShaded(SDL_Renderer* r, const Theme& theme, const SDL_Rect& rect);
+// Temporary global: draw shaded widget faces as dark glass instead of the
+// screen art. Used by the Options page only.
+void SetGlassWidgets(bool glass);
+// Temporary global: replace the page background with dark glass.
+void SetGlassPage(bool glass);
 // The three-line bevel round a rectangle: lit from the top right, pressed
 // the other way about.
 void DrawBevel(SDL_Renderer* r, const Theme& theme, const SDL_Rect& rect, bool pressed);

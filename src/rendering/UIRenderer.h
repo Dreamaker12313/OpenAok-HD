@@ -63,12 +63,20 @@ public:
     static void DrawFPS(SDL_Renderer* sdl_r, int fps, int win_w);
     // The rollover help in the lower-left corner of the view: what the button
     // under the cursor does, or what a right-click would do in the world.
+    static void SetHelpEnabled(bool enabled);
+    static void SetHudHidden(bool hidden);
     static void DrawHelpText(ECS::Simulation& sim, SDL_Renderer* sdl_r, int win_w, int win_h);
 
     // True when the point is over panel art rather than the world, so a click
     // there does not also reach into the map behind it. Decided by the art's
     // own pixels: the world shows through wherever the frame is transparent.
     static bool PointOverHud(int win_w, int win_h, int x, int y);
+
+    // The extra circular button on the left command block: tap it to toggle
+    // the world's tap button between right (orders) and left (selection).
+    static SDL_Rect MouseModeButtonRect(int win_w, int win_h);
+    static SDL_Rect ShiftButtonRect(int win_w, int win_h);
+    static SDL_Rect GroupButtonRect(int win_w, int win_h, int group);
 
     // Where the interface art reserves the minimap: the diamond's bounding box.
     static SDL_FRect MinimapRect(int win_w, int win_h);
@@ -106,6 +114,7 @@ public:
         Pack,         // pack the selected trebuchets (choice 1) or unpack them (0)
         Treason,      // Treason at the selected Castle, in a Regicide game
         Convert,      // the selected Monks convert a unit or building, chosen next
+        DropRelic,    // a Monk puts the relic it carries on the ground
         Heal,         // the selected Monks heal a unit, chosen next
         Unload,       // the selected transport unloads where the player points next
         GatherPoint,  // the selected building's gather point, chosen next
@@ -113,6 +122,10 @@ public:
         CancelOrder,  // the order waiting for its target, or the building being placed, given up
         BackToWork,   // the villagers inside the selected building sent back to work
         Caption,      // words in a slot, not a button: the Market's "Sell:"
+        FindTownCenter, // default card: find the player's Town Center
+        IdleVillager,   // default card: next idle villager
+        IdleMilitary,   // default card: next idle military unit
+        AttackGround,   // siege: fire at the ground
     };
     struct Command {
         CommandKind kind = CommandKind::Produce;
@@ -148,6 +161,8 @@ public:
         SDL_FRect rect{0.0f, 0.0f, 0.0f, 0.0f};
         bool affordable = false;
         bool enabled = false;
+        // Actual dat costs, as text for the command tooltip.
+        std::string cost_text;
     };
     static constexpr int kCommandSlots = 15;   // a 5x3 grid
 
@@ -156,8 +171,9 @@ public:
     enum class Action { None, PlaceBuilding, DeleteBuilding, TrainUnit, Research,
                         SetStance, Stop, Ungarrison, TownBell, Patrol, Guard, Follow,
                         Garrison, Repair, Sell, Buy, LockGate, Pack, Treason, Convert,
-                        Heal, Unload, GatherPoint, RemoveGatherPoint, CancelOrder,
-                        BackToWork, Form, Disband };
+                        Heal, DropRelic, Unload, GatherPoint, RemoveGatherPoint, CancelOrder,
+                        BackToWork, Form, Disband, FindTownCenter, IdleVillager,
+                        IdleMilitary, AttackGround };
 
     // The formation the player last chose; a group move marches in it.
     static Core::Formation CurrentFormation();
@@ -233,6 +249,9 @@ public:
     // The cards a group selection shows, for drawing and for clicking.
     static int BuildSelectionCards(ECS::Simulation& sim, int win_w, int win_h,
                                    SelectionCard* out, int max_out);
+    // Multi-selection paging: page number, count, and the small nav button.
+    static SDL_Rect SelectionNavRect(int win_w, int win_h);
+    static void NextSelectionPage(ECS::Simulation& sim, int win_w, int win_h, int delta);
 
     // The top bar's buttons and the mini-map's: which one is under a point,
     // or -1. The mini-map's are only those currently shown.
@@ -247,11 +266,30 @@ public:
     static bool AdvancedCommands();
     // Turns them on, as a scenario's Use Advanced Buttons does.
     static void ShowAdvancedCommands();
+    static void CloseBuildMenu();
     // Whether the game's Help is on: the rollover help, and the
     // notifications' lines (rendering/Alerts).
     static bool HelpShown();
     // The mini-map's mode: 0 normal, 1 combat, 2 economic.
     static int MinimapMode();
+
+    // What the panel describes, for the Thor's deck (thor/Thor): its name and
+    // icon as the panel shows them, its hit points, how many are selected,
+    // and how far the selected building's first queued item is.
+    struct Inspected {
+        int unit_id = -1;
+        uint32_t icon_slp = 0;
+        int icon_frame = -1;
+        std::string name;
+        int hp = 0;
+        int max_hp = 0;
+        int selected = 0;
+        int queue_done = 0;     // of queue_total, in milliseconds
+        int queue_total = 0;
+    };
+    static Inspected Inspect(ECS::Simulation& sim);
+    // The icon a queue slot shows.
+    static void QueueIcon(ECS::Simulation& sim, const QueueSlot& slot, uint32_t& slp, int& frame);
 
     // A line of help for the lower-left corner, set by whoever knows what the
     // cursor is over in the world; cleared every frame.

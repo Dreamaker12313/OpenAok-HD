@@ -27,6 +27,7 @@ public:
     struct TerrainTile {
         SDL_Texture* atlas = nullptr;
         SDL_Rect src{0, 0, 0, 0};
+        int frame = -1;
     };
     // The cell of `type`'s set that the tile at (x, y) draws, whatever the
     // tile's terrain was before.

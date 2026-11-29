@@ -873,6 +873,13 @@ public:
         case TerrainType::Stone1:       return "Stone1";
         case TerrainType::Stone2:       return "Stone2";
         case TerrainType::Ice:          return "Ice";
+        case TerrainType::Snow:         return "Snow";
+        case TerrainType::DirtSnow:     return "DirtSnow";
+        case TerrainType::GrassSnow:    return "GrassSnow";
+        case TerrainType::Jungle:       return "Jungle";
+        case TerrainType::Bamboo:       return "Bamboo";
+        case TerrainType::PineForest:   return "PineForest";
+        case TerrainType::SnowForest:   return "SnowForest";
         default:                        return "";
         }
     }

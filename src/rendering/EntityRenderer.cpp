@@ -14,6 +14,7 @@
 #include "ecs/components/Health.h"
 #include "ecs/components/Doppelganger.h"
 #include "ecs/components/Owner.h"
+#include "ecs/components/Projectile.h"
 #include "ecs/components/Waypoints.h"
 #include "ecs/components/Building.h"
 #include "ecs/components/Identity.h"
@@ -269,6 +270,8 @@ struct RenderEntry {
     uint32_t fallback_color;
     float fallback_w, fallback_h;
     bool flip_h;
+    // Degrees clockwise for a projectile's screen-space flight direction.
+    float angle = 0.0f;
     // Drawn at ground level, under the fog, with the ground (FogRenderer.h).
     bool ground;
     // Standing on ground the player has explored but does not see now:
@@ -343,8 +346,12 @@ bool GroundLevel(int slp_id) {
 void DrawSprite(SDL_Renderer* sdl_r, const RenderEntry& e) {
     if (e.tex_ptr) {
         SDL_Texture* tex = static_cast<SDL_Texture*>(e.tex_ptr);
+        SDL_FPoint center{e.dest.w * 0.5f, e.dest.h * 0.5f};
         if (e.flip_h) {
-            SDL_RenderCopyExF(sdl_r, tex, &e.src, &e.dest, 0.0, nullptr, SDL_FLIP_HORIZONTAL);
+            SDL_RenderCopyExF(sdl_r, tex, &e.src, &e.dest, e.angle, &center,
+                              SDL_FLIP_HORIZONTAL);
+        } else if (e.angle != 0.0f) {
+            SDL_RenderCopyExF(sdl_r, tex, &e.src, &e.dest, e.angle, &center, SDL_FLIP_NONE);
         } else {
             SDL_RenderCopyF(sdl_r, tex, &e.src, &e.dest);
         }
@@ -650,7 +657,18 @@ void EntityRenderer::DrawGroundLevel(ECS::Simulation& sim, Renderer& renderer, S
         // pieces, each from its own atlas with its own facings, in the dat's
         // layer order. The first piece carries the selection and health bar.
         if (const auto* pieces = registry.try_get<ECS::Components::SpritePieces>(entity)) {
-            const int owner_player = ColourOf(registry, entity);
+            // A Mill's donkey walks its round; building art is otherwise still.
+        if (registry.all_of<ECS::Components::Building>(entity)) {
+            const auto* id = registry.try_get<ECS::Components::Identity>(entity);
+            if (id != nullptr && sprite.frames_per_angle > 1 &&
+                (id->unit_id == 68 || id->unit_id == 129 ||
+                 id->unit_id == 130 || id->unit_id == 131)) {
+                const int per = sprite.frames_per_angle;
+                const int base = (sprite.slp_frame / per) * per;
+                sprite.slp_frame = base + static_cast<int>((SDL_GetTicks() / 120) % per);
+            }
+        }
+        const int owner_player = ColourOf(registry, entity);
             bool first = true;
             for (int p = 0; p < pieces->count; ++p) {
                 const ECS::Components::SpritePiece& piece = pieces->piece[p];
@@ -734,7 +752,9 @@ void EntityRenderer::DrawGroundLevel(ECS::Simulation& sim, Renderer& renderer, S
             const int n = std::max(1, sprite.angles);
             int angle_index = Core::FixedMath::Facet(sprite.heading, n);
             sprite.flip_h = false;
-            if (n > 1 && angle_index > n / 2) {
+            // Odd five-angle strips store all five directions; mirroring
+            // them folds east back onto west.
+            if (n > 2 && n % 2 == 0 && angle_index > n / 2) {
                 sprite.flip_h = true;
                 angle_index = n - angle_index;
             }
@@ -786,6 +806,17 @@ void EntityRenderer::DrawGroundLevel(ECS::Simulation& sim, Renderer& renderer, S
             return;
         }
 
+        // A Mill's donkey walks its round; building art is otherwise still.
+        if (registry.all_of<ECS::Components::Building>(entity)) {
+            const auto* id = registry.try_get<ECS::Components::Identity>(entity);
+            if (id != nullptr && sprite.frames_per_angle > 1 &&
+                (id->unit_id == 68 || id->unit_id == 129 ||
+                 id->unit_id == 130 || id->unit_id == 131)) {
+                const int per = sprite.frames_per_angle;
+                const int base = (sprite.slp_frame / per) * per;
+                sprite.slp_frame = base + static_cast<int>((SDL_GetTicks() / 120) % per);
+            }
+        }
         const int owner_player = ColourOf(registry, entity);
         const HAL::ArtPlace art = atlas ? graphics.Art(static_cast<uint32_t>(sprite.slp_id), owner_player)
                                         : HAL::ArtPlace{};
@@ -801,13 +832,34 @@ void EntityRenderer::DrawGroundLevel(ECS::Simulation& sim, Renderer& renderer, S
             // The hotspot is the texel that sits on the tile, from the SLP
             // frame header. Mirroring a frame mirrors its hotspot too, so a
             // flipped frame anchors at (width - hotspot_x).
-            const int anchor_x = e.flip_h ? (gf.rect.w - gf.hotspot_x) : gf.hotspot_x;
+            // Some art carries a different hotspot on an animation frame,
+            // which lifts the whole unit for one facing. Anchor every frame of
+            // a facing on its first frame instead.
+            int hot_x = gf.hotspot_x, hot_y = gf.hotspot_y;
+            const int per = std::max(1, sprite.frames_per_angle);
+            const int base_frame = (e.frame / per) * per;
+            if (!registry.all_of<ECS::Components::Building>(entity) &&
+                sprite.slp_id != 1496 && sprite.slp_id != 1951 &&
+                atlas != nullptr && base_frame >= 0 &&
+                static_cast<size_t>(base_frame) < atlas->frames.size()) {
+                hot_x = atlas->frames[static_cast<size_t>(base_frame)].hotspot_x;
+                hot_y = atlas->frames[static_cast<size_t>(base_frame)].hotspot_y;
+            }
+            const int anchor_x = e.flip_h ? (gf.rect.w - hot_x) : hot_x;
             e.dest.x = sx - static_cast<float>(anchor_x);
-            e.dest.y = sy - static_cast<float>(gf.hotspot_y) -
+            e.dest.y = sy - static_cast<float>(hot_y) -
                        static_cast<float>(sprite.lift_px);
             e.dest.w = static_cast<float>(gf.rect.w);
             e.dest.h = static_cast<float>(gf.rect.h);
-            
+            if (const auto* flight = registry.try_get<ECS::Components::Projectile>(entity)) {
+                // World to screen: x grows right, the isometric y is halved.
+                const float wx = (flight->to.x - flight->from.x).ToFloat();
+                const float wy = (flight->to.y - flight->from.y).ToFloat();
+                const float sx_dir = wx - wy;
+                const float sy_dir = (wx + wy) * 0.5f;
+                constexpr float kPi = 3.14159265358979323846f;
+                e.angle = std::atan2(sy_dir, sx_dir) * 180.0f / kPi + 90.0f;
+            }
             e.outline_player = owner_player;
             const HAL::ArtPlace outline = graphics.Outline(static_cast<uint32_t>(sprite.slp_id));
             e.outline_tex = outline.PageOf(gf.rect);
@@ -909,24 +961,6 @@ void EntityRenderer::DrawGroundLevel(ECS::Simulation& sim, Renderer& renderer, S
             add_marker(kWaypointGraphic, rally.at.x.ToFloat(), rally.at.y.ToFloat(),
                        (now / static_cast<uint32_t>(flag_ms)) % static_cast<uint32_t>(flag_frames),
                        owner);
-        }
-        // A selected unit's waypoints: the same flag at the point it is
-        // walking to and at each laid after it.
-        auto routed = registry.view<ECS::Components::Waypoints, ECS::Components::Selectable,
-                                    ECS::Components::Owner>();
-        for (auto u : routed) {
-            if (!routed.get<ECS::Components::Selectable>(u).is_selected) continue;
-            const Core::PlayerId owner = routed.get<ECS::Components::Owner>(u).player_id;
-            if (owner != Core::LocalPlayer()) continue;
-            const uint32_t frame = (now / static_cast<uint32_t>(flag_ms)) % static_cast<uint32_t>(flag_frames);
-            if (const auto* path = registry.try_get<ECS::Components::Path>(u); path != nullptr && path->has_goal) {
-                add_marker(kWaypointGraphic, path->goal.x.ToFloat(), path->goal.y.ToFloat(), frame, owner);
-            }
-            const auto& route = routed.get<ECS::Components::Waypoints>(u);
-            for (int i = 0; i < route.count; ++i) {
-                const auto& p = route.points[static_cast<size_t>(i)];
-                add_marker(kWaypointGraphic, p.x.ToFloat(), p.y.ToFloat(), frame, owner);
-            }
         }
     }
 
@@ -1068,9 +1102,19 @@ void EntityRenderer::DrawGroundLevel(ECS::Simulation& sim, Renderer& renderer, S
                 if (!atlas || atlas->frames.empty()) return;
                 const HAL::ArtPlace art = graphics.Art(static_cast<uint32_t>(info.slp_id), ColourOf(registry, b));
                 if (art.page == nullptr) return;
-                const int frame_ms = std::max(1, cfg.GetFrameMs(graphic, 100));
+                // Some damage composites carry a one-second delay per frame,
+                // which reads as a still picture. Fire should flicker.
+                const int frame_ms = std::clamp(cfg.GetFrameMs(graphic, 80), 40, 100);
                 const size_t frame = (now / static_cast<uint32_t>(frame_ms) +
                                       static_cast<uint32_t>(phase)) % atlas->frames.size();
+                static std::unordered_map<int, uint32_t> last_fire_log;
+                if (last_fire_log[graphic] != now / 1000u) {
+                    last_fire_log[graphic] = now / 1000u;
+                    std::ofstream log("/dev/null", std::ios::app);
+                    if (log) log << "FIRE graphic=" << graphic << " slp=" << info.slp_id
+                                 << " frames=" << atlas->frames.size() << " ms=" << frame_ms
+                                 << " frame=" << frame << "\n";
+                }
                 const HAL::GraphicFrame& gf = atlas->frames[frame];
                 if (gf.rect.w <= 0) return;
                 RenderEntry e{};

@@ -78,6 +78,10 @@ struct Worker {
     Core::Fixed32 dropoff_beyond = Core::Fixed32(-1);
     // What it is building -- or, Repairing, mending: a building or a unit.
     entt::entity target_building = entt::null;
+    // The gathering it broke off to build: The Conquerors' villagers go back
+    // to it when the building stands, rather than standing idle beside it.
+    entt::entity return_resource = entt::null;
+    VillagerJob return_job = VillagerJob::None;
 
     // A farmer works on its Farm's field (`field_of`), at one spot of it
     // after another: `field_spot`, the `field_step`th, a new one once it has

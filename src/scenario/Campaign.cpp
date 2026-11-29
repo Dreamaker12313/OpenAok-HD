@@ -21,6 +21,9 @@ constexpr size_t kEntryBytes = 4 + 4 + kEntryNameBytes + kEntryFileBytes;
 // The first of LANGUAGE.DLL's campaign strings, and the block each takes.
 constexpr int kCampaignStrings = 34928;
 constexpr int kCampaignStride = 30;
+// The Conquerors' four campaigns: the block after the Age of Kings' eight and
+// two reserved ones. Each keeps sixteen scenario slots before its name.
+constexpr int kConquerorsStrings = 35228;
 constexpr int kDescriptionOffset = 1000;
 
 uint32_t U32(const std::vector<uint8_t>& b, size_t at) {
@@ -73,12 +76,24 @@ bool Parse(const std::vector<uint8_t>& bytes, Campaign& out, std::string* error)
     return true;
 }
 
-// The campaign's number, from the names "cam1" .. "cam8"; 0 for any other.
+// The campaign's number, from "cam1" .. "cam8" and The Conquerors' "xcam1"
+// .. "xcam4" (the book's slots 5 to 8); 0 for any other.
 int Number(const Campaign& campaign) {
     std::string n = campaign.name;
     std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return std::tolower(c); });
-    if (n.size() != 4 || n.compare(0, 3, "cam") != 0 || n[3] < '1' || n[3] > '9') return 0;
-    return n[3] - '0';
+    if (n.size() == 4 && n.compare(0, 3, "cam") == 0 && n[3] >= '1' && n[3] <= '8') {
+        return n[3] - '0';
+    }
+    if (n.size() == 5 && n.compare(0, 4, "xcam") == 0 && n[4] >= '1' && n[4] <= '4') {
+        return 4 + (n[4] - '0');
+    }
+    return 0;
+}
+
+bool Conquerors(const Campaign& campaign) {
+    std::string n = campaign.name;
+    std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) { return std::tolower(c); });
+    return n.size() == 5 && n.compare(0, 4, "xcam") == 0;
 }
 
 Progress::Record* Find(Progress::Book& book, const std::string& player, const std::string& campaign) {
@@ -168,6 +183,15 @@ CampaignStrings StringsOf(const Campaign& campaign) {
     CampaignStrings s;
     const int n = Number(campaign);
     if (n == 0) return s;
+    if (Conquerors(campaign)) {
+        // The Conquerors' block starts after the eight Age of Kings ones;
+        // the scenario slots are sixteen and the name sits after them.
+        s.list = kConquerorsStrings + kCampaignStride * (n - 5);
+        s.first_scenario = s.list + 1;
+        s.name = s.list + 17;
+        s.description = s.list + kDescriptionOffset;
+        return s;
+    }
     s.list = kCampaignStrings + kCampaignStride * (n - 1);
     s.first_scenario = s.list + 1;
     s.name = s.list + 1 + static_cast<int>(campaign.scenarios.size());

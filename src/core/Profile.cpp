@@ -42,8 +42,19 @@ Options Load() {
         else if (key == "audio_taunts") options.audio_taunts = value != 0;
         else if (key == "graphics_detail") options.graphics_detail = value;
         else if (key == "widescreen") options.widescreen = value != 0;
+        else if (key == "widescreen_overlay") options.widescreen_overlay = value != 0;
+        else if (key == "show_groups") options.show_groups = value != 0;
+        else if (key == "show_side_buttons") options.show_side_buttons = value != 0;
+        else if (key == "lishu_font") options.lishu_font = value != 0;
+        else if (key == "simulated_mouse") options.simulated_mouse = value != 0;
+        else if (key == "mouse_dpi") options.mouse_dpi = std::max(100, std::min(2000, value));
+        else if (key == "english_voices") options.english_voices = value != 0;
         else if (key == "no_selection_limit") options.no_selection_limit = value != 0;
         else if (key == "production_queue") options.production_queue = value != 0;
+        else if (key == "vsync") options.vsync = value != 0;
+        else if (key == "fps_limit") options.fps_limit = value;
+        else if (key == "hud_revision") options.hud_revision = value;
+        else if (key == "layout_revision") options.layout_revision = value;
         else if (key == "top_bar_size") options.top_bar_size = value;
         else if (key == "panel_size") options.panel_size = value;
         else if (key == "text_size") options.text_size = value;
@@ -56,6 +67,31 @@ Options Load() {
             }
         }
     }
+    // 30 fps is no longer offered: old profiles are moved to the default.
+    options.fps_limit = options.fps_limit >= 120 ? 120 : options.fps_limit >= 60 ? 60 : 120;
+    // Older profiles kept HUD scales that now occupy most of a handheld
+    // screen. One-time migration back to 100%.
+    if (options.hud_revision < 1) {
+        options.top_bar_size = 100;
+        options.panel_size = 100;
+        options.text_size = 100;
+        options.hud_revision = 1;
+    }
+    // Older profiles defaulted to the saved 4:3 size; the stock layout is
+    // now the adaptive, full-width one.
+    if (options.layout_revision < 1) {
+        options.widescreen = true;
+        options.widescreen_overlay = false;
+        options.layout_revision = 2;
+    } else if (options.layout_revision < 2) {
+        // First launch of the B-HUD build: start at the High profile, never
+        // at an old 1024/1280 layout that would look like the official HUD.
+        options.screen_width = 1536;
+        options.screen_height = 864;
+        options.widescreen = true;
+        options.widescreen_overlay = false;
+        options.layout_revision = 2;
+    }
     for (int* size : {&options.top_bar_size, &options.panel_size, &options.text_size}) {
         *size = std::clamp(*size, kInterfaceSizeLeast, kInterfaceSizeMost);
     }
@@ -64,10 +100,12 @@ Options Load() {
         if (const char* user = std::getenv("USER")) options.name = user;
         else if (const char* user_name = std::getenv("USERNAME")) options.name = user_name;
     }
-    // Only the three screen sizes.
+    // The four screen sizes.
     if (!((options.screen_width == 800 && options.screen_height == 600) ||
           (options.screen_width == 1024 && options.screen_height == 768) ||
-          (options.screen_width == 1280 && options.screen_height == 1024))) {
+          (options.screen_width == 1280 && options.screen_height == 1024) ||
+          (options.screen_width == 1536 && options.screen_height == 864) ||
+          (options.screen_width == 1920 && options.screen_height == 1080))) {
         options.screen_width = 1024;
         options.screen_height = 768;
     }
@@ -88,8 +126,19 @@ void Save(const Options& options) {
         << "audio_taunts " << (options.audio_taunts ? 1 : 0) << "\n"
         << "graphics_detail " << options.graphics_detail << "\n"
         << "widescreen " << (options.widescreen ? 1 : 0) << "\n"
+        << "widescreen_overlay " << (options.widescreen_overlay ? 1 : 0) << "\n"
+        << "show_groups " << (options.show_groups ? 1 : 0) << "\n"
+        << "show_side_buttons " << (options.show_side_buttons ? 1 : 0) << "\n"
+        << "lishu_font " << (options.lishu_font ? 1 : 0) << "\n"
+        << "simulated_mouse " << (options.simulated_mouse ? 1 : 0) << "\n"
+        << "mouse_dpi " << options.mouse_dpi << "\n"
+        << "english_voices " << (options.english_voices ? 1 : 0) << "\n"
         << "no_selection_limit " << (options.no_selection_limit ? 1 : 0) << "\n"
         << "production_queue " << (options.production_queue ? 1 : 0) << "\n"
+        << "vsync " << (options.vsync ? 1 : 0) << "\n"
+        << "fps_limit " << options.fps_limit << "\n"
+        << "hud_revision " << options.hud_revision << "\n"
+        << "layout_revision " << options.layout_revision << "\n"
         << "top_bar_size " << options.top_bar_size << "\n"
         << "panel_size " << options.panel_size << "\n"
         << "text_size " << options.text_size << "\n"

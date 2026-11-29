@@ -309,6 +309,11 @@ void Run(Turn& turn, const Script::Act& act, bool& disable_self) {
         }
         break;
 
+    case Action::UpJumpRule:
+    case Action::UpGetThreatData:
+    case Action::UpRetaskGatherers:
+    case Action::UpRequestHunters:
+        break;
     case Action::COUNT:
         break;
     }

@@ -14,6 +14,7 @@
 #include "hal/Audio.h"
 #include "hal/Avi.h"
 #include "hal/Indeo5.h"
+#include "hal/stb/stb_image.h"
 #include "hal/Window.h"
 
 namespace Screens::Movies {
@@ -21,14 +22,14 @@ namespace Screens::Movies {
 namespace {
 
 // The start-up sequence, in order.
-constexpr const char* kStartup[] = {"mslogo", "eslogo", "age2"};
+constexpr const char* kStartup[] = {"mslogo", "eslogo", "aoe2hd_op"};
 
 // The picture is shown at twice its size.
 constexpr int kZoom = 2;
 
 // Full screen, the display is switched to 640x480 for the movies.
-constexpr int kScreenWidth = 640;
-constexpr int kScreenHeight = 480;
+constexpr int kScreenWidth = 1366;
+constexpr int kScreenHeight = 768;
 
 // How much soundtrack is kept queued ahead of the playing.
 constexpr double kAudioAhead = 1.0;
@@ -40,6 +41,8 @@ struct Player {
     HAL::Avi::File file;
     HAL::Indeo5::Decoder decoder;
     HAL::Indeo5::Picture picture;
+    bool mjpeg = false;
+    std::vector<uint8_t> rgb;
     std::vector<uint8_t> chunk;
     size_t next_frame = 0;    // the next picture to decode
     size_t next_audio = 0;    // the next block of soundtrack to queue
@@ -66,7 +69,9 @@ std::string Find(const std::string& name) {
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     const std::string candidates[] = {
         "../assets/original/avi/" + name + ".avi",
+        "../assets/original/avi/" + upper + ".AVI",
         "../assets/original/AVI/" + upper + ".AVI",
+        "../assets/original/AVI/" + name + ".avi",
         "../original_game_1999/GAME/AVI/" + upper + ".AVI",
         "../original_game_1999/GAME/avi/" + name + ".avi",
     };
@@ -128,11 +133,13 @@ bool Open(Player& p, const std::string& path, SDL_Renderer* renderer, bool sound
         std::cerr << "[Movies] " << error << std::endl;
         return false;
     }
-    if (!IsIndeo5(p.file.fourcc)) {
-        std::cerr << "[Movies] " << path << " is not Indeo 5" << std::endl;
+    p.mjpeg = p.file.fourcc == HAL::Avi::FourCC("MJPG") ||
+              p.file.fourcc == HAL::Avi::FourCC("mjpg");
+    if (!p.mjpeg && !IsIndeo5(p.file.fourcc)) {
+        std::cerr << "[Movies] " << path << " is not Indeo 5 or MJPEG" << std::endl;
         return false;
     }
-    HAL::Indeo5::Init(p.decoder);
+    if (!p.mjpeg) HAL::Indeo5::Init(p.decoder);
     p.chunk.reserve(p.file.largest_chunk);
     p.next_frame = 0;
     p.next_audio = 0;
@@ -186,14 +193,30 @@ bool Advance(Player& p, size_t due) {
             p.failed = true;
             break;
         }
-        const HAL::Indeo5::Frame result =
-            HAL::Indeo5::Decode(p.decoder, p.chunk.data(), p.chunk.size(), p.picture);
-        if (result == HAL::Indeo5::Frame::Failed) {
-            std::cerr << "[Movies] frame " << p.next_frame << ": " << p.decoder.error << std::endl;
-            p.failed = true;
-            break;
+        if (p.mjpeg) {
+            int w = 0, h = 0, channels = 0;
+            stbi_uc* image = stbi_load_from_memory(p.chunk.data(), static_cast<int>(p.chunk.size()),
+                                                   &w, &h, &channels, 3);
+            if (image == nullptr) {
+                std::cerr << "[Movies] bad MJPEG frame " << p.next_frame << std::endl;
+                p.failed = true;
+                break;
+            }
+            p.rgb.assign(image, image + static_cast<size_t>(w) * h * 3);
+            stbi_image_free(image);
+            p.picture.width = w;
+            p.picture.height = h;
+            fresh = true;
+        } else {
+            const HAL::Indeo5::Frame result =
+                HAL::Indeo5::Decode(p.decoder, p.chunk.data(), p.chunk.size(), p.picture);
+            if (result == HAL::Indeo5::Frame::Failed) {
+                std::cerr << "[Movies] frame " << p.next_frame << ": " << p.decoder.error << std::endl;
+                p.failed = true;
+                break;
+            }
+            fresh |= result == HAL::Indeo5::Frame::Picture;
         }
-        fresh |= result == HAL::Indeo5::Frame::Picture;
         ++p.next_frame;
     }
     return fresh;
@@ -207,7 +230,21 @@ void Upload(Player& p) {
         SDL_LockTexture(p.texture, nullptr, &pixels, &pitch) != 0) {
         return;
     }
-    HAL::Indeo5::ToArgb(p.picture, static_cast<uint8_t*>(pixels), pitch);
+    if (p.mjpeg) {
+        uint8_t* out = static_cast<uint8_t*>(pixels);
+        for (int y = 0; y < p.picture.height; ++y) {
+            const uint8_t* src = p.rgb.data() + static_cast<size_t>(y) * p.picture.width * 3;
+            uint8_t* dst = out + static_cast<size_t>(y) * pitch;
+            for (int x = 0; x < p.picture.width; ++x) {
+                dst[x * 4 + 0] = src[x * 3 + 2];
+                dst[x * 4 + 1] = src[x * 3 + 1];
+                dst[x * 4 + 2] = src[x * 3 + 0];
+                dst[x * 4 + 3] = 255;
+            }
+        }
+    } else {
+        HAL::Indeo5::ToArgb(p.picture, static_cast<uint8_t*>(pixels), pitch);
+    }
     SDL_UnlockTexture(p.texture);
     p.showing = true;
 }
@@ -217,8 +254,10 @@ void Draw(HAL::Window& window, const Player& p) {
     window.BeginFrame();
     window.Clear(0, 0, 0);
     if (p.showing && p.texture != nullptr) {
-        const int w = p.texture_w * kZoom;
-        const int h = p.texture_h * kZoom;
+        const float scale = std::min(static_cast<float>(window.GetWidth()) / p.texture_w,
+                                     static_cast<float>(window.GetHeight()) / p.texture_h);
+        int w = static_cast<int>(p.texture_w * scale);
+        int h = static_cast<int>(p.texture_h * scale);
         const SDL_Rect dest = {(window.GetWidth() - w) / 2, (window.GetHeight() - h) / 2, w, h};
         SDL_RenderCopy(window.GetSDLRenderer(), p.texture, nullptr, &dest);
     }

@@ -1,182 +1,96 @@
-# OpenAokHD v1.5
+# OpenAokHD 1.7
 
-![DLC 文明特色兵种](docs/images/dlc-units.jpg)
+**《帝国时代 II：HD 版》的 Android 原生移植，使用你自己的 HD 游戏数据运行。**
 
-![HD 开场过场](docs/images/hd-intro.png)
+本项目基于 [OpenAoK](https://github.com/Zaydme/openaok) 引擎，针对 Android 触控和 16:9 / 18:9 手机屏幕重做了界面与操作。
 
-> 当前版本：**v1.5**（对比 v1.2 `xmusic3` 基线）。完整修复与新增列表见
-> [CHANGELOG-v1.5.md](CHANGELOG-v1.5.md)。
+![OpenAokHD 1.7 游戏界面](screenshots/hud-1080.jpg)
 
-## v1.5 亮点
+## 1.7 新界面
 
-- 31 个文明与 DLC 特色兵种全部可生产、升级，官方图标与头像修复。
-- HD `intro.slp` 32 位 SLP 解码，开场过场与中文旁白。
-- 中文战役、教程、场景、嘲讽语音完整接入，可切中/英。
-- HUD 命令区、小地图按钮、框选、驻扎、弹道、攻击动画集中修复。
-- 历史页 31 文明官方文本与插图；中文 UTF-8 修复。
-- 标题思源宋体、正文 Sarasa Fixed SC、剧情霞鹜文楷。
+### DE 风格分离式 HUD
 
----
+- 深色玻璃材质，资源顶栏、选中面板、命令区、编队区各自独立。
+- 1080p 下整体按 864 基准等比缩放，不再只放大背景、文字和图标仍偏小。
+- 命令区 5×3 正方形格填满右侧面板。
+- 编队区位于选中面板与命令区之间，两行 4×2 贴底。
+- 小地图按钮在小地图井和选中面板之间居中。
+- 864 / 768 / 600 / 1080 都保持同一布局与完整功能。
+- 所有绘制区与点击区使用同一套缩放坐标。
 
-**[简体中文](README.zh-CN.md)** | [English](README.md)
+### HD 主菜单
 
-# OpenAokHD
+- 保留 HD 版主菜单的木屋、旗帜、盾牌和羊皮纸视觉。
+- 单人游戏、游戏教程、历史、多人游戏、地图编辑器、选项、MOD 管理器、退出。
+- 中文标题和说明按 800×600 逻辑分辨率布局，适配不同窗口宽度。
 
-**《帝国时代 II：HD 版》的 Android 原生移植 / 触控增强版，基于 OpenAoK + Thor AoK。**
+![HD 主菜单](screenshots/hd-main-menu.jpg)
 
-OpenAokHD 读取玩家自己的 **Age of Empires II: HD Edition（2013）** 数据，在 Android arm64 上运行，
-支持 31 个文明、原版 + 征服者 + HD 三个资料片的战役，并为 AYN Thor 这类双屏掌机做了触控命令面板。
+## 功能
 
-> 本项目不包含任何游戏数据。你需要自己拥有正版《帝国时代 II：HD 版》。
-> 与 Microsoft / Forgotten Empires 无关联。
-
----
-
-## 当前功能
-
-### 游戏内容
-
-- **31 个文明**（含 HD DLC 文明，Gaia 另计）
-- **国王时代 / 征服者 / 非洲王国 / 蛮王崛起 / 失落帝国** 战役入口
-- DLC 战役从 HD 的 `.cpx2` / `.aoe2campaign` 转换成引擎可读的 `.cpx`
-- 征服者与 HD 的随机地图、真实世界地图
-- 18 个官方 HD 随机地图脚本（Green Arabia、`es_*` 系列）从数据包读取
-- 征服者 / HD 资料片 AI（`gamedata_x1`、`gamedata_x2`）已加入数据包
-- 中文界面、中文单位/科技/文明名
-- 中文文本按字换行，白色文字 + 黑色八方向描边
-
-### HD 界面
-
-- 解码 HD 的 **32 位 SLP**（`main_32.slp`、`xcam*_32.slp`、`scr*_32.slp` 等）
-- 主菜单、战役书、战役地图、自定义战役页使用 HD 背景
-- HD 背景作为独立图层绘制，原版按钮/招牌帧保留，避免换图后按钮失效
-- 战役地图使用各 DLC 自己的 `*_campaign_render.jpg` / `maps/*.jpg`
-- 失落帝国使用官方战役地图素材：7 个战役页带地图背景、3D 图标、悬停简介和 `.cpx` 真实任务文本
-
-### HD 局内界面
-
-- 16:9 画面使用原生 **1280×720** 局内布局（Thor 实际 1688×768），不再拉伸 800×600
-- 决定版风格分离底栏：左侧建筑/命令面板 + 单位面板，右侧独立小地图块
-- 小地图借用各文明自己的底栏材质，并有独立木框
-- 时代文字居中，资源栏与顶栏右侧按钮重新对齐
-- 暂停菜单保留游戏画面，不再盖整块黑底
-
-### Android / 触控
-
-- arm64 Android 29+
-- 双屏：上屏地图，下屏触控命令面板
-- 单屏设备自动使用原版布局
-- 数据导入：选择 `OpenAoK-data` 文件夹，校验 manifest 后复制到应用内部
-- 应用名 **OpenAokHD**，国王头像圆角图标
-
----
-
-## 数据包
-
-仓库**不包含**游戏数据。请在自己的电脑上生成：
-
-```sh
-python3 -m pip install pillow numpy
-python3 android/package.py --hd "/path/to/Age2HD"
-```
-
-输出：
-
-```text
-android/build/OpenAoK-data/
-```
-
-然后：
-
-1. 把 `OpenAoK-data` 复制到手机（SD 卡或内部存储）；
-2. 启动 OpenAokHD；
-3. 选择 `OpenAoK-data` 文件夹；
-4. 等待校验/复制完成，进入游戏。
-
-数据包当前约 **1 GB**，包含：
-
-- HD 图形/声音/地形/语言
-- DLC 文明与单位数据
-- 15 个 HD 战役（非洲 4、蛮王 4、失落 7）
-- HD 界面背景与战役插画
-
----
+- HD 版 `Data/*.drs` 数据读取：图形、界面、音效、地形、语言。
+- HD 官方 AI：
+  - `gamedata.drs` 标准 AI；
+  - 场景内嵌 `.per`；
+  - DLC 战役 AI 编译与执行；
+  - 场景 AI 无有效规则时回退标准 AI。
+- 战役与 DLC 战役：
+  - 场景触发器、目标、外交、AI Script Goal；
+  - DLC 场景说明与草图插画；
+  - 修复进战役闪退、退回主菜单卡死。
+- 触控操作：
+  - 点选、框选、长按；
+  - 编队 Shift 增删；
+  - 命令格、编队、顶栏、小地图、选中分页完整命中。
+- 中文界面与游戏内文本，按字换行。
 
 ## 构建
 
-### Android
-
-需要：
-
-- Android SDK + NDK（arm64）
-- CMake / Ninja
-- 项目自带的 `android/` Gradle 工程
+需要 Android SDK、NDK 28、JDK 21、CMake。
 
 ```sh
 cd android
-./gradlew assembleDebug
+./gradlew assembleRelease
 ```
 
-APK 输出在 `android/app/build/outputs/apk/debug/`。
+首次运行需要导入你自己购买的《帝国时代 II：HD 版》数据：
 
-> 发布版请使用自己的签名；不要提交 `local.properties`、`*.jks`、`build/`。
+```sh
+python3 android/package.py --hd "<Steam>/steamapps/common/Age2HD"
+```
 
-### Desktop
+把生成的 `OpenAoK-data` 放到手机存储，在应用中选择该目录并授权。仓库不包含任何游戏数据。
+
+桌面端仍可按上游 OpenAoK 的方式构建：
 
 ```sh
 ./build.sh
 cd build && ./OpenAoK
 ```
 
-桌面构建主要用于调试引擎逻辑；Android 触控面板只在 Android 构建启用。
-
----
-
-## 源码结构
+## 目录
 
 ```text
-src/
-  ai/            电脑玩家
-  core/          游戏规则、地图、输入
-  ecs/           单位、建筑、战斗、触发器
-  hal/           SDL、窗口、SLP、音频、网络
-  rendering/     地图/单位/UI/文字
-  screens/       主菜单、战役、设置、对话框
-  scenario/      场景与战役读写
-  save/          存档
-tools/data/      HD 数据转换、SLP/DRS/战役转换
-android/         Android 工程与数据打包
-third_party/     SDL2、genieutils、FreeType 等
+src/           引擎与界面源码
+src/ai/        AI 脚本解析与运行时
+src/ecs/       模拟、触发器、单位与建筑
+src/rendering/ HUD、世界渲染
+src/screens/   主菜单、战役、选项
+tools/         数据转换与检查工具
+docs/          文档与 1.7 更新说明
+android/       Android 工程与打包脚本
+third_party/   第三方源码
 ```
 
-关键 HD 转换脚本：
+## 版本
 
-- `tools/data/convert_hd.py`：HD 数据布局转换
-- `tools/data/extract_interface_data.py`：界面/战役资源索引
-- `tools/data/convert_dlc_campaigns.py`：HD DLC 战役转换
-- `tools/data/slp.py`：8 位 SLP 读写
-- `tools/data/encode_rect_slp.py`：RGB 图转 8 位 SLP
-- `tools/data/slp32.cpp`：32 位 HD SLP 解码为 PPM
+- 版本名：`1.7`
+- 版本号：`381`
+- 发布包：`OpenAokHD-1.7.apk`
+- 更新说明：[CHANGELOG-1.7.md](CHANGELOG-1.7.md)
 
----
+## 许可
 
-## 已知限制
+代码遵循仓库中的 `LICENSE`。游戏数据、图形、声音和文本版权归 Microsoft / Xbox Game Studios 所有，本项目不分发游戏数据。
 
-- **原版 / 征服者开场**：`.MM` 过场目前仍走任务说明页 + 手动重播，自动多段 `.MM` 播放尚未完成。
-- **失落帝国 / DLC 配音**：中文配音只覆盖原版和征服者，HD 资料片没有完整中文语音。
-- **官方随机地图脚本**：18 个 `.rms` 已能列出并读取，但并非所有 HD 脚本关键字都保证被解析器支持。
-- **HD 单位素材**仍是 2013 HD 的 8 位 SLP，尚未解码决定版 32 位单位。
-- 失落帝国战役页使用官方 HD 截图裁进数据包，因为 2013 HD 版没有独立的静态模块图。
-- 数据包约 1 GB，首次导入较慢。
-
----
-
-## 许可与致谢
-
-- 引擎基于 [OpenAoK](https://github.com/Zaydme/openaok)（C++20 / SDL2）
-- Thor 双屏/触控改造基于 **Thor AoK**
-- 32 位 SLP 解码使用 [genieutils](https://github.com/Tapsa/genieutils)
-- SLP/DRS 格式参考 [openage](https://github.com/SFTtech/openage)
-- 《帝国时代 II》版权归 Microsoft / Forgotten Empires 所有
-
-代码许可证见 `LICENSE`；第三方组件见 `THIRD_PARTY_NOTICES.md`。
+本项目与 Microsoft、Xbox Game Studios 无关联。

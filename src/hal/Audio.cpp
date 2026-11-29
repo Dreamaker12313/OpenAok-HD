@@ -3,6 +3,8 @@
 #include <SDL2/SDL.h>
 
 #include <algorithm>
+#include <cctype>
+#include <filesystem>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -80,6 +82,13 @@ struct Device {
     MusicChannel music;
     MusicChannel narration;   // played at the master volume, not the music's
     MovieChannel movie;
+    struct AmbientChannel {
+        Clip clip;
+        size_t position = 0;
+        int level = kUnity;
+        bool active = false;
+        std::string path;
+    } ambient;
 };
 
 Device g_device;
@@ -119,6 +128,19 @@ void Mix(void* /*user*/, Uint8* stream, int bytes) {
                                            static_cast<int>(count * sizeof(int16_t)));
         narration_samples = got > 0 ? static_cast<size_t>(got) / sizeof(int16_t) : 0;
         if (narration_samples == 0 && !narration.decoding) narration.active = false;
+    }
+    // A looping terrain ambience, under the master volume.
+    auto& ambient = g_device.ambient;
+    if (ambient.active && !ambient.clip.samples.empty()) {
+        const auto& samples = ambient.clip.samples;
+        size_t i = 0;
+        while (i + 1 < count && !samples.empty()) {
+            if (ambient.position + 1 >= samples.size()) ambient.position = 0;
+            mix[i] += samples[ambient.position] * ambient.level;
+            mix[i + 1] += samples[ambient.position + 1] * ambient.level;
+            i += 2;
+            ambient.position += 2;
+        }
     }
     // A movie's soundtrack, at its own full level.
     MovieChannel& movie = g_device.movie;
@@ -271,6 +293,40 @@ bool OpenArchive(const std::string& path) {
     return true;
 }
 
+void OverlayLooseMods(const std::string& mods_dir) {
+    std::error_code ec;
+    if (g_device.owned.empty() || !std::filesystem::is_directory(mods_dir, ec)) return;
+    DrsArchive& archive = *g_device.owned.front();
+    for (const auto& mod : std::filesystem::directory_iterator(mods_dir, ec)) {
+        if (ec || !mod.is_directory()) continue;
+        bool enabled = true;
+        std::ifstream cfg(mod.path() / "mod.json");
+        if (cfg) {
+            std::string text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
+            const size_t p = text.find("\"enabled\"");
+            if (p != std::string::npos && text.find("false", p) != std::string::npos) enabled = false;
+        }
+        if (!enabled) continue;
+        const auto dir = mod.path() / "resources" / "_common" / "drs" / "sounds";
+        if (!std::filesystem::is_directory(dir, ec)) continue;
+        for (const auto& item : std::filesystem::directory_iterator(dir, ec)) {
+            if (ec || !item.is_regular_file()) continue;
+            const std::string name = item.path().filename().string();
+            const size_t dot = name.find('.');
+            if (dot == std::string::npos || name.substr(dot) != ".wav") continue;
+            const std::string stem = name.substr(0, dot);
+            if (stem.empty() || !std::all_of(stem.begin(), stem.end(), ::isdigit)) continue;
+            std::ifstream in(item.path(), std::ios::binary);
+            std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (data.empty()) continue;
+            const uint32_t id = static_cast<uint32_t>(std::stoul(stem));
+            const uint32_t offset = static_cast<uint32_t>(archive.data.size());
+            archive.data.insert(archive.data.end(), data.begin(), data.end());
+            archive.entries[id] = DrsEntry{offset, static_cast<uint32_t>(data.size())};
+        }
+    }
+}
+
 void UseArchive(const DrsArchive& archive) {
     g_device.archives.push_back(&archive);
 }
@@ -286,6 +342,16 @@ bool Start(const Clip* clip, int file_id, float volume, float pan) {
     const int right = static_cast<int>(level * std::min(1.0f, 1.0f + p) * kUnity);
 
     SDL_LockAudioDevice(g_device.id);
+    // The same sound already speaking is restarted from its beginning: a
+    // repeated unit acknowledgement must answer every click.
+    for (int v = 0; v < kVoices; ++v) {
+        Voice& voice = g_device.voices[v];
+        if (voice.clip != nullptr && voice.file_id == file_id) {
+            voice = Voice{clip, 0, left, right, file_id};
+            SDL_UnlockAudioDevice(g_device.id);
+            return true;
+        }
+    }
     // A free voice, or else the quietest one if this is louder.
     int chosen = -1;
     int quietest = kUnity * 2;
@@ -309,6 +375,66 @@ bool Play(int file_id, float volume, float pan) {
     const Clip* clip = Load(file_id);
     if (clip == nullptr) return false;
     return Start(clip, file_id, volume, pan);
+}
+
+bool PlayAmbient(const std::string& path, float volume) {
+    {
+        std::ofstream log("/dev/null", std::ios::app);
+        if (log) log << "AMBIENT ENTER: " << path << " dev=" << g_device.id << "\n";
+    }
+    auto& ambient = g_device.ambient;
+    if (ambient.active && ambient.path == path) {
+        ambient.level = static_cast<int>(std::clamp(volume, 0.0f, 1.0f) * kUnity);
+        return true;
+    }
+    SDL_AudioSpec spec{};
+    Uint8* data = nullptr;
+    Uint32 length = 0;
+    std::string actual = path;
+    if (SDL_LoadWAV(actual.c_str(), &spec, &data, &length) == nullptr) {
+        // The data package on shared storage, when the private copy has not
+        // been imported yet.
+        if (actual.rfind("../", 0) == 0) {
+            actual = "/sdcard/Download/OpenAoK-data/" + actual.substr(3);
+            if (SDL_LoadWAV(actual.c_str(), &spec, &data, &length) == nullptr) {
+                // Last resort: the copy shipped in the APK's assets.
+                const std::string asset = "ambient/" +
+                    std::filesystem::path(path).filename().string();
+                if (SDL_LoadWAV(asset.c_str(), &spec, &data, &length) == nullptr) {
+                    std::ofstream log("/dev/null", std::ios::app);
+                    if (log) log << "AMBIENT FAIL: " << path << " | " << SDL_GetError() << "\n";
+                    return false;
+                }
+                actual = asset;
+            }
+        } else {
+            return false;
+        }
+    }
+    {
+        std::ofstream log("/dev/null", std::ios::app);
+        if (log) log << "AMBIENT OK: " << actual << " " << spec.freq << "Hz "
+                     << static_cast<int>(spec.channels) << "ch\n";
+    }
+    Clip clip;
+    Convert(clip, spec.format, spec.channels, spec.freq, data, static_cast<int>(length));
+    SDL_FreeWAV(data);
+    if (clip.samples.empty()) return false;
+    SDL_LockAudioDevice(g_device.id);
+    ambient.clip = std::move(clip);
+    ambient.position = 0;
+    ambient.level = static_cast<int>(std::clamp(volume, 0.0f, 1.0f) * kUnity);
+    ambient.active = true;
+    ambient.path = path;
+    SDL_UnlockAudioDevice(g_device.id);
+    return true;
+}
+
+void StopAmbient() {
+    if (g_device.id == 0) return;
+    SDL_LockAudioDevice(g_device.id);
+    g_device.ambient = Device::AmbientChannel{};
+    SDL_UnlockAudioDevice(g_device.id);
 }
 
 bool PlayMp3(const std::string& path, float volume) {

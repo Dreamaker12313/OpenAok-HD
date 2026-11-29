@@ -1,4 +1,5 @@
 #include <iostream>
+#include "hal/stb/stb_image.h"
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -7,6 +8,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <ctime>
 #include <vector>
 #include "ecs/components/Transform.h"
@@ -14,6 +17,7 @@
 #include "ecs/components/Health.h"
 #include "ecs/components/Selectable.h"
 #include "ecs/components/Owner.h"
+#include "ecs/components/Building.h"
 #include "ecs/components/Worker.h"
 #include "core/Command.h"
 #include "core/CommandQueue.h"
@@ -31,6 +35,9 @@
 #include "hal/TextInput.h"
 #include "hal/Touch.h"
 #include "hal/Window.h"
+#include "nlohmann/json.hpp"
+#include "miniz.h"
+#include "hal/TextureManager.h"
 #include "ecs/Simulation.h"
 #include "rendering/Renderer.h"
 #include "rendering/EntityRenderer.h"
@@ -47,6 +54,7 @@
 #include "core/GameSetup.h"
 #include "core/Hotkeys.h"
 #include "core/InputManager.h"
+#include "thor/Thor.h"
 #include "core/Media.h"
 #include "core/Profile.h"
 #include "core/Rules.h"
@@ -56,7 +64,9 @@
 #include "core/IsometricMath.h"
 #include "hal/GraphicCache.h"
 #include "audio/Music.h"
+#include "audio/Notices.h"
 #include "audio/SoundSystem.h"
+#include "ai/Brain.h"
 #include "ai/Doctrine.h"
 #include "net/Lobby.h"
 #include "net/Lockstep.h"
@@ -71,6 +81,7 @@
 #include "screens/Movies.h"
 #include "screens/Screens.h"
 #include "screens/Slides.h"
+#include "screens/Campaigns.h"
 
 #ifdef _WIN32
 // Force High-Performance GPU on Windows (NVIDIA & AMD)
@@ -221,7 +232,31 @@ bool LoadData() {
     Core::Media::Load("../assets/extracted_data/media.json");
     // The computer players' figures, from the game's AI files.
     AI::Doctrine::Load("../assets/extracted_data/ai.json");
-    // The game's text, by string id.
+    // The game's text, by string id. A data package made before the string
+    // table existed would leave every menu label blank; keep one in the APK.
+    {
+        std::error_code ec;
+        const char* path = "../assets/extracted_data/strings.json";
+        const bool present = std::filesystem::exists(path, ec) &&
+                             std::filesystem::file_size(path, ec) > 0;
+        if (!present) {
+            if (SDL_RWops* rw = SDL_RWFromFile("strings.json", "rb")) {
+                const Sint64 size = SDL_RWsize(rw);
+                std::filesystem::create_directories("../assets/extracted_data", ec);
+                std::ofstream out(path, std::ios::binary);
+                std::vector<char> buffer(1 << 20);
+                Sint64 left = size;
+                while (out && left > 0) {
+                    const size_t ask = static_cast<size_t>(std::min<Sint64>(left, buffer.size()));
+                    const size_t got = SDL_RWread(rw, buffer.data(), 1, ask);
+                    if (got == 0) break;
+                    out.write(buffer.data(), static_cast<std::streamsize>(got));
+                    left -= static_cast<Sint64>(got);
+                }
+                SDL_RWclose(rw);
+            }
+        }
+    }
     Core::Strings::Load("../assets/extracted_data/strings.json");
     Core::Hotkeys::Load("../assets/extracted_data/hotkeys.json");
     // The random map scripts and AI. Opened before the simulation, whose map
@@ -499,6 +534,12 @@ void ParseFlags(int argc, char* argv[], Launch& launch) {
             // A Death Match: 20,000 of every resource.
             setup.death_match = true;
             setup.resources = Core::StartingResources::DeathMatch;
+        } else if (arg == "--wonderrace") {
+            setup.wonder_race = true;
+        } else if (arg == "--kingofthehill") {
+            setup.king_of_the_hill = true;
+        } else if (arg == "--defendwonder") {
+            setup.defend_wonder = true;
         } else if (arg == "--population" && i + 1 < argc) {
             // The lobby's population limit: the largest of its choices (25 to
             // 1000) not over the number given.
@@ -864,18 +905,40 @@ bool ScriptDone() { return g_script.next >= g_script.clicks.size(); }
 // Ceiling on how often a frame is drawn. The simulation runs a fixed step,
 // so faster frames gain nothing.
 constexpr int kFpsCap = 120;
-constexpr Micros kMinFrame{1000000 / kFpsCap};
+
+// The display's refresh rate is the hard ceiling; a 60 Hz panel must not be
+// asked for 120 fps.
+void CapFrameRateToDisplay(HAL::Window& window) {
+    int display = window.GetSDLWindow() != nullptr
+        ? SDL_GetWindowDisplayIndex(window.GetSDLWindow()) : 0;
+    SDL_DisplayMode mode{};
+    if (SDL_GetCurrentDisplayMode(display, &mode) == 0 && mode.refresh_rate > 0) {
+        auto& profile = Core::Profile::Current();
+        profile.fps_limit = std::clamp(std::min(profile.fps_limit, mode.refresh_rate),
+                                       30, kFpsCap);
+    }
+}
+
+Micros MinFrame() {
+    const int fps = std::clamp(Core::Profile::Current().fps_limit, 30, kFpsCap);
+    return Micros{1000000 / fps};
+}
 
 void HoldFrame(std::chrono::high_resolution_clock::time_point started) {
     // Sleeps out the rest of the frame.
     const auto spent = std::chrono::duration_cast<Micros>(
         std::chrono::high_resolution_clock::now() - started);
-    if (spent < kMinFrame) std::this_thread::sleep_for(kMinFrame - spent);
+    const Micros min_frame = MinFrame();
+    if (spent < min_frame) std::this_thread::sleep_for(min_frame - spent);
 }
 
+
+static void MenuTrace(const char*) {}
 // The menus, at 800x600, until they ask for something.
 Screens::Request RunMenus(HAL::Window& window, const Launch& launch) {
-    window.SetGameSize(Screens::kMenuWidth, Screens::kMenuHeight);
+    MenuTrace("RunMenus start");
+    window.SetGameSize(Screens::kRenderWidth, Screens::kRenderHeight);
+    HAL::Touch::SetUiOnly(true);
     SDL_Renderer* sdl_r = window.GetSDLRenderer();
     int frames_left = launch.screenshot_after_frames;
     Audio::Music::Menus();
@@ -896,6 +959,7 @@ Screens::Request RunMenus(HAL::Window& window, const Launch& launch) {
                 quit.kind = Screens::Request::Kind::Quit;
                 return quit;
             }
+            HAL::ObserveInput(event);
             window.TranslateEvent(event);
             Screens::HandleEvent(event);
         }
@@ -914,7 +978,7 @@ Screens::Request RunMenus(HAL::Window& window, const Launch& launch) {
         // The plain pointer, on the menus' own cursor art.
         int mx = 0, my = 0;
         window.MouseState(mx, my);
-        if (const HAL::GraphicAtlas* cursors = HAL::GraphicCache::Get().GetInterfaceAtlas(51000);
+        if (!HAL::TouchMode()) if (const HAL::GraphicAtlas* cursors = HAL::GraphicCache::Get().GetInterfaceAtlas(51000);
             cursors != nullptr && cursors->base != nullptr && !cursors->frames.empty()) {
             const HAL::GraphicFrame& f = cursors->frames[0];
             const SDL_Rect dest = {mx - f.hotspot_x, my - f.hotspot_y, f.rect.w, f.rect.h};
@@ -929,6 +993,8 @@ Screens::Request RunMenus(HAL::Window& window, const Launch& launch) {
             quit.kind = Screens::Request::Kind::Quit;
             return quit;
         }
+        static bool traced_menu_frame = false;
+        if (!traced_menu_frame) { traced_menu_frame = true; MenuTrace("first menu frame"); }
         window.Present();
         HoldFrame(started);
     }
@@ -950,8 +1016,105 @@ struct Play {
 // instructions before it, its aftermath after -- at the menus' 800x600,
 // until its button is pressed. False when the player closes the window
 // instead (or once --screenshot has written its image).
+
+// The HD intro's frames are 32-bit BGRA SLP video; the classic decoder cannot
+// read its scanline format. The frames were converted to PNG and are played
+// here directly, with the Chinese narration.
+bool RunIntroPng(HAL::Window& window, const Launch& launch) {
+    const char* paths[8] = {
+        "../assets/original/Campaign/media_intro/intro_clean1.png",
+        "../assets/original/Campaign/media_intro/intro_clean2.png",
+        "../assets/original/Campaign/media_intro/intro_clean3.png",
+        "../assets/original/Campaign/media_intro/intro_clean4.png",
+        "../assets/original/Campaign/media_intro/intro_clean5.png",
+        "../assets/original/Campaign/media_intro/intro_clean6.png",
+        "../assets/original/Campaign/media_intro/intro_clean7.png",
+        "../assets/original/Campaign/media_intro/intro_clean8.png",
+    };
+    const int durations[8] = {1800, 3500, 3500, 3500, 3500, 3500, 3500, 4000};
+    SDL_Renderer* r = window.GetSDLRenderer();
+    SDL_Texture* textures[8] = {};
+    for (int i = 0; i < 8; ++i) {
+        int w = 0, h = 0, n = 0;
+        stbi_uc* pixels = stbi_load(paths[i], &w, &h, &n, 4);
+        if (pixels == nullptr) continue;
+        textures[i] = SDL_CreateTexture(r, SDL_PIXELFORMAT_ABGR8888,
+                                        SDL_TEXTUREACCESS_STATIC, w, h);
+        if (textures[i] != nullptr) {
+            SDL_UpdateTexture(textures[i], nullptr, pixels, w * 4);
+        }
+        stbi_image_free(pixels);
+    }
+    if (textures[0] == nullptr) return true;
+
+    if (!launch.mute && launch.screenshot_path.empty()) {
+        const char* audio_paths[] = {
+            "../assets/original/Sound/campaign/intro.mp3",
+            "../assets/original/Campaign/Sound/intro.mp3",
+            "../original_game_1999/GAME/SOUND/CAMPAIGN/intro.mp3",
+        };
+        std::string chosen;
+        std::error_code ec;
+        for (const char* p : audio_paths) {
+            if (std::filesystem::exists(p, ec)) { chosen = p; break; }
+        }
+        const bool played = !chosen.empty() && HAL::Audio::PlayNarration(chosen);
+        std::ofstream log("/dev/null", std::ios::app);
+        if (log) log << "INTRO AUDIO chosen=" << chosen << " played=" << played << "\n";
+    }
+    const Uint32 started = SDL_GetTicks();
+    Uint32 shown_at = started;
+    int index = 0;
+    while (index < 8 && SDL_GetTicks() - started < 30000) {
+        SDL_Event event;
+        bool skip = false;
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_QUIT) { index = 8; break; }
+            HAL::ObserveInput(event);
+            window.TranslateEvent(event);
+            if (event.type == SDL_MOUSEBUTTONDOWN ||
+                (event.type == SDL_KEYDOWN &&
+                 (event.key.keysym.sym == SDLK_ESCAPE || event.key.keysym.sym == SDLK_SPACE))) {
+                skip = true;
+            }
+        }
+        const Uint32 now = SDL_GetTicks();
+        if (!skip && now - shown_at >= static_cast<Uint32>(durations[index])) {
+            ++index;
+            shown_at = now;
+            continue;
+        }
+        if (skip) break;
+        window.BeginFrame();
+        window.Clear(0, 0, 0, 255);
+        if (textures[index] != nullptr) {
+            int tw = 0, th = 0;
+            SDL_QueryTexture(textures[index], nullptr, nullptr, &tw, &th);
+            const int ww = window.GetWidth(), wh = window.GetHeight();
+            const float scale = std::min(static_cast<float>(ww) / tw,
+                                         static_cast<float>(wh) / th);
+            const SDL_Rect dst = {static_cast<int>((ww - tw * scale) / 2),
+                                  static_cast<int>((wh - th * scale) / 2),
+                                  static_cast<int>(tw * scale), static_cast<int>(th * scale)};
+            SDL_RenderCopy(r, textures[index], nullptr, &dst);
+        }
+        window.Present();
+        HAL::Audio::PumpNarration();
+        SDL_Delay(4);
+    }
+    HAL::Audio::StopNarration();
+    for (SDL_Texture*& t : textures) {
+        if (t != nullptr) SDL_DestroyTexture(t);
+        t = nullptr;
+    }
+    return true;
+}
+
+bool RunSlides(HAL::Window& window, const Screens::Slides::Show& show, const Launch& launch,
+               int capture_at = -1, bool* ok_out = nullptr);
+
 bool RunScreen(HAL::Window& window, const Launch& launch) {
-    window.SetGameSize(Screens::kMenuWidth, Screens::kMenuHeight);
+    window.SetGameSize(Screens::kRenderWidth, Screens::kRenderHeight);
     SDL_Renderer* sdl_r = window.GetSDLRenderer();
     int frames_left = launch.screenshot_after_frames;
     while (true) {
@@ -960,6 +1123,7 @@ bool RunScreen(HAL::Window& window, const Launch& launch) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_QUIT) return false;
+            HAL::ObserveInput(event);
             window.TranslateEvent(event);
             Screens::HandleEvent(event);
         }
@@ -969,6 +1133,12 @@ bool RunScreen(HAL::Window& window, const Launch& launch) {
             Screens::HandleEvent(up);
         }
         const Screens::Request request = Screens::TakeRequest();
+        if (request.kind == Screens::Request::Kind::PlayIntro) {
+            bool started = false;
+            RunSlides(window, Screens::Slides::Named(request.path, request.entry), launch, -1, &started);
+            if (!started) Screens::Campaigns::SetIntroError(Screens::Slides::LastError());
+            continue;
+        }
         if (request.kind == Screens::Request::Kind::Begin) return true;
         if (request.kind == Screens::Request::Kind::Quit) return false;
 
@@ -977,7 +1147,7 @@ bool RunScreen(HAL::Window& window, const Launch& launch) {
         Screens::Draw(sdl_r);
         int mx = 0, my = 0;
         window.MouseState(mx, my);
-        if (const HAL::GraphicAtlas* cursors = HAL::GraphicCache::Get().GetInterfaceAtlas(51000);
+        if (!HAL::TouchMode()) if (const HAL::GraphicAtlas* cursors = HAL::GraphicCache::Get().GetInterfaceAtlas(51000);
             cursors != nullptr && cursors->base != nullptr && !cursors->frames.empty() &&
             launch.screenshot_path.empty()) {
             const HAL::GraphicFrame& f = cursors->frames[0];
@@ -1009,13 +1179,15 @@ bool RunMission(HAL::Window& window, const Scenario::File& file, const Launch& l
 // that time and its frame written to the launch's image path instead, and
 // false returned as for a closed window.
 bool RunSlides(HAL::Window& window, const Screens::Slides::Show& show, const Launch& launch,
-               int capture_at = -1) {
+               int capture_at, bool* ok_out) {
     namespace Slides = Screens::Slides;
     const bool capture = capture_at >= 0;
     SDL_Renderer* sdl_r = window.GetSDLRenderer();
-    window.SetGameSize(Screens::kMenuWidth, Screens::kMenuHeight);
+    window.SetGameSize(Screens::kRenderWidth, Screens::kRenderHeight);
     const bool sound = !launch.mute && launch.screenshot_path.empty();
-    if (!Slides::Start(show, sound, sdl_r)) return true;
+    const bool ok = Slides::Start(show, sound, sdl_r);
+    if (ok_out != nullptr) *ok_out = ok;
+    if (!ok) return true;
     std::cout << "[App] Slides " << show.name << std::endl;
     // The narration is the show's only sound.
     HAL::Audio::StopMusic();
@@ -1047,6 +1219,7 @@ bool RunSlides(HAL::Window& window, const Screens::Slides::Show& show, const Lau
                 Slides::Stop();
                 return false;
             }
+            HAL::ObserveInput(event);
             window.TranslateEvent(event);
             if (skips(event)) Slides::Skip();
         }
@@ -1084,8 +1257,14 @@ CampaignGame CampaignOf(const Core::GameSetup& setup) {
     CampaignGame game;
     if (setup.scenario.empty() || setup.scenario_entry < 0) return game;
     Scenario::Campaign campaign;
-    if (!Scenario::LoadCampaign(setup.scenario, campaign)) return game;
-    game.number = Scenario::CampaignNumber(campaign);
+    if (Scenario::LoadCampaign(setup.scenario, campaign)) {
+        game.number = Scenario::CampaignNumber(campaign);
+    }
+    if (game.number == 0) {
+        const std::string stem = std::filesystem::path(setup.scenario).stem().string();
+        if (stem.rfind("xcam", 0) == 0) game.number = 8 + std::atoi(stem.c_str() + 4);
+        else if (stem.rfind("cam", 0) == 0) game.number = std::atoi(stem.c_str() + 3);
+    }
     game.scenario = setup.scenario_entry + 1;
     return game;
 }
@@ -1113,24 +1292,45 @@ std::string RecordingPath(const Core::GameSetup& setup) {
 
 GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSetup setup,
                 Net::Session& session, const Launch& launch, const Play& play = {}) {
-    const auto& profile = Core::Profile::Current();
-    const int game_h = launch.direct ? launch.window.game_height : profile.screen_height;
+    CapFrameRateToDisplay(window);
+    auto& profile = Core::Profile::Current();
+    Core::InputManager::Get().ResetDrag();
+    // The saved HUD and aspect presets apply to every game; legacy sizes
+    // were migrated by Profile::Load.
+    const bool wide = launch.frame_width > 0 || launch.widescreen || profile.widescreen;
+    // A 4:3 game is exactly 1024x768 whatever resolution an older profile
+    // saved; otherwise the HUD is laid out for 1024 while the picture is
+    // still 16:9 and the right end is cut off.
+    const int game_h = launch.direct ? launch.window.game_height : wide ? profile.screen_height : 768;
     // Widescreen: as wide as the screen at this height, the interface centred.
     const int game_w = launch.frame_width > 0 ? launch.frame_width
-                       : launch.widescreen || profile.widescreen
-                           ? window.WideWidth(game_h)
-                           : launch.direct ? launch.window.game_width : profile.screen_width;
+                       : wide ? window.WideWidth(game_h)
+                              : launch.direct ? launch.window.game_width : 1024;
     window.SetGameSize(game_w, game_h);
+    HAL::Touch::SetUiOnly(false);
+    SDL_RenderSetScale(window.GetSDLRenderer(), 1.0f, 1.0f);
     GameDialogs::Reset();
     Rendering::UIRenderer::NewGame();
     Rendering::EntityRenderer::ClearMarkers();
+    // A campaign's Chinese mission narration must not bleed into the game:
+    // stop it as the scenario starts, and restart trigger sounds from zero so
+    // the English in-game voice lines get the narration channel.
+    HAL::Audio::StopNarration();
+    Audio::Notices::Reset();
+    // Flush the menu's render target/viewport before the first game frame:
+    // otherwise that frame can lay the HUD out for the menu's 1366px frame
+    // and the right edge of the bottom bar is clipped until the next one.
+    window.BeginFrame();
+    window.Clear(0, 0, 0, 255);
+    window.Present();
     Rendering::EntityRenderer::ClearFlashes();
     Rendering::Alerts::Reset();
     // The ground baked for the last game is not this one's.
     Rendering::TerrainRenderer::InvalidateChunks();
     Rendering::Messages::Reset();
     Core::CommandQueue::Get().PopAllCommands();
-    Audio::Music::Game();
+    Audio::Music::Game(setup.players[Core::LocalPlayer()].civ,
+                            0, 0);
 
     // === Simulation ===
     if (!profile.name.empty() && Core::LocalPlayer() < Core::kMaxPlayers &&
@@ -1202,6 +1402,40 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
         }
     }
     ApplyCaptureFlags(*sim, launch, mcx, mcy);
+    // A scenario's saved editor view is the intended opening camera (Joan of
+    // Arc's camp is one). Only when the scenario has none fall back to the
+    // player's first building/unit.
+    const Scenario::File* opening = ECS::Triggers::ScenarioOf(sim->GetRegistry());
+    const bool saved_view = opening != nullptr && opening->camera_x >= 0 && opening->camera_y >= 0;
+    if (!saved_view) {
+        auto& registry = sim->GetRegistry();
+        entt::entity focus = entt::null;
+        auto buildings = registry.view<ECS::Components::Transform,
+                                       ECS::Components::Owner,
+                                       ECS::Components::Building>();
+        for (auto e : buildings) {
+            if (buildings.get<ECS::Components::Owner>(e).player_id == Core::LocalPlayer()) {
+                focus = e;
+                break;
+            }
+        }
+        if (focus == entt::null) {
+            auto units = registry.view<ECS::Components::Transform,
+                                       ECS::Components::Owner,
+                                       ECS::Components::Selectable>();
+            for (auto e : units) {
+                if (units.get<ECS::Components::Owner>(e).player_id == Core::LocalPlayer()) {
+                    focus = e;
+                    break;
+                }
+            }
+        }
+        if (focus != entt::null) {
+            const auto& p = registry.get<ECS::Components::Transform>(focus).position;
+            mcx = static_cast<int>(std::lround(p.x.ToFloat()));
+            mcy = static_cast<int>(std::lround(p.y.ToFloat()));
+        }
+    }
     // --advance: the simulation's own fixed tick, run ahead of the first frame.
     // AOE_AI_TRACE=1 prints the computer players minute by minute meanwhile.
     {
@@ -1239,24 +1473,68 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
     Rendering::Messages::SetSinglePlayer(session.role == Net::Role::Offline);
     const bool fresh = scenario != nullptr && session.role == Net::Role::Offline &&
                        play.load_path.empty() && play.playback == nullptr;
+    __android_log_print(ANDROID_LOG_INFO, "OpenAokHD", "CAMPAIGN number=%d scenario=%d path=%s fresh=%d",
+                        campaign.number, campaign.scenario, setup.scenario.c_str(), fresh ? 1 : 0);
+    {
+        std::ofstream log("/dev/null", std::ios::app);
+        if (log) log << "CAMPAIGN number=" << campaign.number << " scenario=" << campaign.scenario
+                     << " fresh=" << fresh << " forced=" << (launch.screenshot_path.empty() ? 0 : 1)
+                     << " path=" << setup.scenario << "\n";
+    }
     // With --screenshot they play only while --clicks has clicks to give.
     if (fresh && campaign.number > 0 && (launch.screenshot_path.empty() || !ScriptDone())) {
-        if (campaign.number == 8 && campaign.scenario == 1 && Screens::Slides::TakeIntro() &&
-            !RunSlides(window, Screens::Slides::Custom("intro"), launch)) {
-            return GameEnd::Quit;
+        // The tutorial's opening movie comes before the map's own
+        // beginning slide, which is already queued when Play was pressed.
+        if (campaign.number == 8 && campaign.scenario == 1) {
+            if (!RunIntroPng(window, launch)) return GameEnd::Quit;
+            const char* tutorial_audio[] = {
+                "../assets/original/Campaign/Sound/c8s1_cn.mp3",
+                "../assets/original/Campaign/Sound/c8s1.mp3",
+                "../assets/original/Sound/campaign/c8s1_cn.mp3",
+                "../assets/original/Sound/campaign/c8s1.mp3",
+                "../original_game_1999/GAME/SOUND/CAMPAIGN/c8s1.mp3",
+            };
+            std::string chosen;
+            std::error_code ec;
+            for (const char* p : tutorial_audio) {
+                if (std::filesystem::exists(p, ec)) {
+                    chosen = p;
+                    break;
+                }
+            }
+            std::ofstream log("/dev/null", std::ios::app);
+            if (log) {
+                log << "TUTORIAL AUDIO path=" << chosen;
+                if (!chosen.empty()) log << " size=" << std::filesystem::file_size(chosen, ec);
+                log << "\n";
+            }
+            if (!chosen.empty()) HAL::Audio::PlayNarration(chosen);
         }
-        if (!RunSlides(window, Screens::Slides::OfScenario(campaign.number, campaign.scenario, true),
+        std::string pending;
+        const bool forced = Screens::Campaigns::TakePendingSlide(pending);
+        if (forced && !RunSlides(window, Screens::Slides::Custom(pending), launch)) return GameEnd::Quit;
+        if (!forced && !RunSlides(window, Screens::Slides::OfScenario(campaign.number, campaign.scenario, true),
                        launch)) {
             return GameEnd::Quit;
         }
+        // A campaign's instructions page: the opening text and its Chinese
+        // narration, even when the .MM slides are absent.
+        if (!RunMission(window, *scenario, launch)) return GameEnd::Quit;
         window.SetGameSize(game_w, game_h);
-        Audio::Music::Game();
+        Audio::Music::Game(setup.players[Core::LocalPlayer()].civ,
+                            campaign.number, campaign.scenario);
     } else if (fresh && campaign.number == 0 &&
                !Scenario::Show(scenario->texts[Scenario::kInstructions]).empty() &&
                (launch.screenshot_path.empty() || launch.mission)) {
         if (!RunMission(window, *scenario, launch)) return GameEnd::Quit;
         window.SetGameSize(game_w, game_h);
     }
+    // The mission/instruction page has just played its Chinese narration.
+    // Stop it now, after those screens and before the first game frame, so it
+    // cannot bleed into the game and the scenario's English lines own the
+    // narration channel.
+    HAL::Audio::StopNarration();
+    Audio::Notices::Reset();
     bool won_game = false;
     // While the scenario asks whether something is selected, it is told what
     // is each time that changes: a SelectionCommand, in lockstep like any
@@ -1297,6 +1575,9 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
     int speed_percent = launch.screenshot_path.empty()
         ? Core::Profile::kGameSpeedPercent[std::clamp(profile.game_speed, 0, 2)] : 100;
 
+    bool playback_paused = false;
+    bool playback_ui_hold = false;
+    int playback_speed = 100;
     auto prev_time = std::chrono::high_resolution_clock::now();
     Micros accumulator{0};
     int fps_frames = 0;
@@ -1328,13 +1609,18 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
     if (session.role == Net::Role::Offline) {
         if (auto* in_force = sim->GetRegistry().ctx().find<Core::GameSetup>()) in_force->cheats = true;
     }
+    // Every game starts in the normal touch controls; simulated mouse is an
+    // in-game opt-in and is never inherited from the previous session.
+    Core::Profile::Current().simulated_mouse = false;
+    HAL::Touch::SetSimulatedMouse(false);
     while (running) {
         auto now = std::chrono::high_resolution_clock::now();
         auto frame_time = std::chrono::duration_cast<Micros>(now - prev_time);
         prev_time = now;
         if (frame_time > kMaxFrame) frame_time = kMaxFrame;
-        const bool paused = session.role == Net::Role::Offline && GameDialogs::Paused();
-        if (!paused) accumulator += frame_time * speed_percent / 100;
+        const bool paused = (session.role == Net::Role::Offline && GameDialogs::Paused()) ||
+                            (play.playback != nullptr && playback_paused);
+        if (!paused) accumulator += frame_time * (play.playback != nullptr ? playback_speed : speed_percent) / 100;
         const float dt = static_cast<float>(frame_time.count()) / 1000000.0f;
 
         // === Input ===
@@ -1347,7 +1633,34 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_QUIT) { running = false; end = GameEnd::Quit; }
             // Input sees the game's own pixels, never the window's.
+            HAL::ObserveInput(event);
             window.TranslateEvent(event);
+            if (play.playback != nullptr &&
+                (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP) &&
+                event.button.button == SDL_BUTTON_LEFT) {
+                const int gx = event.button.x;
+                const int gy = event.button.y;
+                int tx = 0, ty = 0;
+                window.ToGame(gx, gy, tx, ty);
+                const bool pause_hit = (tx >= 0 && tx < 130 && ty >= 28 && ty < 108) ||
+                                       (gx >= 0 && gx < 130 && gy >= 28 && gy < 108);
+                const bool speed_hit = (tx >= 130 && tx < 280 && ty >= 28 && ty < 108) ||
+                                       (gx >= 130 && gx < 280 && gy >= 28 && gy < 108);
+                if (event.type == SDL_MOUSEBUTTONDOWN && (pause_hit || speed_hit)) {
+                    playback_ui_hold = true;
+                    continue;
+                }
+                if (event.type == SDL_MOUSEBUTTONUP) {
+                    const bool held = playback_ui_hold;
+                    playback_ui_hold = false;
+                    if (held || pause_hit || speed_hit) {
+                        if (pause_hit) playback_paused = !playback_paused;
+                        else if (speed_hit)
+                            playback_speed = playback_speed == 100 ? 200 : playback_speed == 200 ? 400 : 100;
+                        continue;
+                    }
+                }
+            }
             // A dialog over the game takes its input first.
             if (GameDialogs::HandleEvent(event, *sim)) continue;
             // Game speed hotkeys (single player).
@@ -1362,6 +1675,33 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
             }
             Core::InputManager::Get().ProcessEvent(event, *sim, renderer);
         }
+        {
+            float tap_x = 0.0f, tap_y = 0.0f;
+            bool tap_right = false;
+            if (HAL::Touch::TakeWorldTap(tap_x, tap_y, tap_right)) {
+                if (Core::InputManager::Get().ConsumeJustPlaced()) {
+                    // The tap placed a building; it is not a move/select.
+                } else if (tap_right) {
+                    Core::InputManager::Get().RightClick(*sim, renderer, tap_x, tap_y);
+                } else {
+                    SDL_Event down{}, up{};
+                    down.type = SDL_MOUSEBUTTONDOWN;
+                    down.button.button = SDL_BUTTON_LEFT;
+                    down.button.state = SDL_PRESSED;
+                    down.button.clicks = 1;
+                    down.button.x = static_cast<Sint32>(tap_x);
+                    down.button.y = static_cast<Sint32>(tap_y);
+                    up = down;
+                    up.type = SDL_MOUSEBUTTONUP;
+                    up.button.state = SDL_RELEASED;
+                    if (!GameDialogs::HandleEvent(down, *sim)) {
+                        Core::InputManager::Get().ProcessEvent(down, *sim, renderer);
+                        Core::InputManager::Get().ProcessEvent(up, *sim, renderer);
+                    }
+                }
+            }
+        }
+        if (session.role == Net::Role::Offline) speed_percent = Thor::Speed(speed_percent);   // the deck's faster/slower
         {
             SDL_Event down, up;
             if (ScriptedClick(down, up)) {
@@ -1381,6 +1721,7 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
         case 4: GameDialogs::Open(GameDialogs::Dialog::Menu); break;
         default: break;
         }
+        GameDialogs::Update();
         switch (GameDialogs::TakeOutcome()) {
         case GameDialogs::Outcome::QuitToMenu: running = false; end = GameEnd::ToMenu; break;
         case GameDialogs::Outcome::QuitGame: running = false; end = GameEnd::Quit; break;
@@ -1389,6 +1730,7 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
             // Into the saved games folder under the name given, as a .gam.
             const std::string path = Screens::SavedGamesDir() + GameDialogs::SaveName() + ".gam";
             if (!Save::WriteFile(*sim, path)) Rendering::Messages::Post(Core::Strings::Get(2402));
+            else window.CaptureFrame(path + ".bmp");
             break;
         }
         case GameDialogs::Outcome::Load: running = false; end = GameEnd::LoadMenu; break;
@@ -1533,6 +1875,22 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
         const float alpha = static_cast<float>(accumulator.count()) / static_cast<float>(kTick.count());
         renderer.Render(*sim, window, alpha);
         GameDialogs::Draw(window.GetSDLRenderer(), *sim, window.GetWidth(), window.GetHeight());
+        if (play.playback != nullptr) {
+            SDL_Renderer* overlay = window.GetSDLRenderer();
+            SDL_RenderSetScale(overlay, 1.0f, 1.0f);
+            const SDL_Rect pause{8, 36, 120, 36};
+            const SDL_Rect speed{136, 36, 136, 36};
+            SDL_SetRenderDrawBlendMode(overlay, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(overlay, 0, 0, 0, 170);
+            SDL_RenderFillRect(overlay, &pause);
+            SDL_RenderFillRect(overlay, &speed);
+            Rendering::Text::DrawShadowed(overlay, Rendering::Text::kArial9, 20, 46,
+                                          playback_paused ? "继续" : "暂停",
+                                          SDL_Color{255, 255, 255, 255}, SDL_Color{0, 0, 0, 255});
+            const std::string speed_text = "速度 " + std::to_string(playback_speed / 100) + "x";
+            Rendering::Text::DrawShadowed(overlay, Rendering::Text::kArial9, 148, 46, speed_text,
+                                          SDL_Color{255, 255, 255, 255}, SDL_Color{0, 0, 0, 255});
+        }
 
         // === Sound: what the view hears of this frame ===
         {
@@ -1551,7 +1909,7 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
         if (!launch.screenshot_path.empty() && ScriptDone() && --screenshot_after_frames <= 0) {
             // The game's frame itself, at the game's size -- with the cursor
             // when the click script ends on a move, as the pointer shows it.
-            if (!launch.clicks.empty() && launch.clicks.back().move) {
+            if (!HAL::TouchMode() && !launch.clicks.empty() && launch.clicks.back().move) {
                 Rendering::UIRenderer::DrawCursor(*sim, renderer, window.GetSDLRenderer());
             }
             if (window.CaptureFrame(launch.screenshot_path)) {
@@ -1639,6 +1997,7 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
         }
         HoldFrame(prev_time);
     }
+    MenuTrace("RunGame loop exited");
     if (launch.report_frames && frame_report.frames > 0) {
         std::cout << "[App] " << frame_report.frames << " frames, average "
                   << static_cast<double>(frame_report.total.count()) / frame_report.frames / 1000.0
@@ -1651,8 +2010,18 @@ GameEnd RunGame(HAL::Window& window, Rendering::Renderer& renderer, Core::GameSe
         const std::string path = RecordingPath(setup);
         if (!Save::WriteRecording(recording, path)) {
             std::cerr << "[App] Could not write the recording " << path << std::endl;
+        } else {
+            window.CaptureFrame(path + ".bmp");
         }
     }
+    HAL::Touch::SetSimulatedMouse(false);
+    MenuTrace("RunGame before AI clear");
+    if (auto* brains = sim->GetRegistry().ctx().find<AI::Brains>()) {
+        brains->brains.clear();
+    }
+    MenuTrace("RunGame before sim reset");
+    sim.reset();
+    MenuTrace("RunGame after sim reset");
     return end;
 }
 
@@ -1711,8 +2080,10 @@ bool RunLobby(Net::Session& session, Core::GameSetup& setup, int host_port, int 
 GameEnd RunEditor(HAL::Window& window, Rendering::Renderer& renderer, const Launch& launch,
                   const std::string& path, bool choose) {
     const auto& profile = Core::Profile::Current();
-    const int w = launch.editor ? launch.window.game_width : profile.screen_width;
-    const int h = launch.editor ? launch.window.game_height : profile.screen_height;
+    // The editor uses the same adaptive widescreen frame as the game.
+    const int h = launch.editor ? launch.window.game_height
+                                : std::max(864, profile.screen_height);
+    const int w = launch.editor ? launch.window.game_width : window.WideWidth(h);
     window.SetGameSize(w, h);
     std::string why;
     if (!Editor::Open(path, w, h, &why)) {
@@ -1731,6 +2102,7 @@ GameEnd RunEditor(HAL::Window& window, Rendering::Renderer& renderer, const Laun
         last = started;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            HAL::ObserveInput(event);
             window.TranslateEvent(event);
             Editor::HandleEvent(event);
         }
@@ -1761,7 +2133,7 @@ GameEnd RunEditor(HAL::Window& window, Rendering::Renderer& renderer, const Laun
         Editor::Draw(sdl_r, renderer);
         int mx = 0, my = 0;
         window.MouseState(mx, my);
-        if (const HAL::GraphicAtlas* cursors = HAL::GraphicCache::Get().GetInterfaceAtlas(51000);
+        if (!HAL::TouchMode()) if (const HAL::GraphicAtlas* cursors = HAL::GraphicCache::Get().GetInterfaceAtlas(51000);
             cursors != nullptr && cursors->base != nullptr && !cursors->frames.empty() &&
             launch.screenshot_path.empty()) {
             const HAL::GraphicFrame& f = cursors->frames[0];
@@ -1807,7 +2179,171 @@ void PrintToLog() {
 
 } // namespace
 
+namespace {
+bool ExtractZip(const std::filesystem::path& zip, const std::filesystem::path& to) {
+    std::ifstream in(zip, std::ios::binary);
+    std::vector<char> archive_data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (archive_data.empty()) return false;
+    mz_zip_archive archive{};
+    if (!mz_zip_reader_init_mem(&archive, archive_data.data(), archive_data.size(), 0)) return false;
+    const mz_uint count = mz_zip_reader_get_num_files(&archive);
+    std::error_code ec;
+    for (mz_uint i = 0; i < count; ++i) {
+        mz_zip_archive_file_stat st{};
+        if (!mz_zip_reader_file_stat(&archive, i, &st)) continue;
+        std::filesystem::path rel(st.m_filename);
+        if (rel.is_absolute() || rel.string().find("..") != std::string::npos) continue;
+        const auto target = to / rel;
+        if (mz_zip_reader_is_file_a_directory(&archive, i)) {
+            std::filesystem::create_directories(target, ec);
+            continue;
+        }
+        std::filesystem::create_directories(target.parent_path(), ec);
+        std::vector<char> data(st.m_uncomp_size);
+        if (!mz_zip_reader_extract_to_mem(&archive, i, data.data(), data.size(), 0)) continue;
+        std::ofstream out(target, std::ios::binary);
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+    mz_zip_reader_end(&archive);
+    return true;
+}
+
+void CopyTree(const std::filesystem::path& from, const std::filesystem::path& to,
+              const std::filesystem::path& backup, const std::string& mod_name,
+              std::map<std::string, std::string>& owners, std::vector<std::string>& conflicts) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(from, ec)) return;
+    for (const auto& item : std::filesystem::recursive_directory_iterator(from, ec)) {
+        if (ec || !item.is_regular_file()) continue;
+        const auto rel = std::filesystem::relative(item.path(), from, ec);
+        if (ec) continue;
+        const auto target = to / rel;
+        const std::string key = target.lexically_normal().string();
+        auto owner = owners.find(key);
+        if (owner == owners.end()) owners.emplace(key, mod_name);
+        else if (owner->second != mod_name) {
+            const std::string text = owner->second + " / " + mod_name + " -> " + rel.string();
+            conflicts.push_back(text);
+            std::cout << "[Mods] conflict: " << text << std::endl;
+        }
+        std::filesystem::create_directories(target.parent_path(), ec);
+        if (!backup.empty() && std::filesystem::exists(target, ec)) {
+            const auto saved = backup / rel;
+            if (!std::filesystem::exists(saved, ec)) {
+                std::filesystem::create_directories(saved.parent_path(), ec);
+                std::filesystem::copy_file(target, saved, std::filesystem::copy_options::overwrite_existing, ec);
+            }
+        }
+        std::filesystem::copy_file(item.path(), target, std::filesystem::copy_options::overwrite_existing, ec);
+    }
+}
+
+void RestoreTree(const std::filesystem::path& backup, const std::filesystem::path& to) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(backup, ec)) return;
+    for (const auto& item : std::filesystem::recursive_directory_iterator(backup, ec)) {
+        if (ec || !item.is_regular_file()) continue;
+        const auto rel = std::filesystem::relative(item.path(), backup, ec);
+        if (ec) continue;
+        const auto target = to / rel;
+        std::filesystem::create_directories(target.parent_path(), ec);
+        std::filesystem::copy_file(item.path(), target, std::filesystem::copy_options::overwrite_existing, ec);
+    }
+}
+
+void ApplyRuntimeFileMods() {
+    const std::filesystem::path root = "..";
+    const auto mods_dir = root / "mods";
+    const auto backup_root = mods_dir / ".backup";
+    const auto state_path = mods_dir / ".state.json";
+    std::error_code ec;
+    if (!std::filesystem::is_directory(mods_dir, ec)) return;
+    nlohmann::json previous = nlohmann::json::array();
+    if (std::ifstream state{state_path}) {
+        try { state >> previous; } catch (...) {}
+    }
+    std::vector<std::string> enabled_now;
+    std::map<std::string, std::string> owners;
+    std::vector<std::string> conflicts;
+    // Unpack zipped mods once, then treat the extracted folders as mods.
+    const auto unpacked = mods_dir / ".unpacked";
+    for (const auto& file : std::filesystem::directory_iterator(mods_dir, ec)) {
+        if (ec || !file.is_regular_file()) continue;
+        const auto ext = file.path().extension().string();
+        if (ext != ".zip" && ext != ".mod") continue;
+        const auto target = unpacked / file.path().stem();
+        const auto stamp = target / ".zipstamp";
+        std::string want = std::to_string(std::filesystem::file_size(file.path(), ec));
+        want += ":";
+        want += std::to_string(static_cast<long long>(std::filesystem::last_write_time(file.path(), ec).time_since_epoch().count()));
+        std::string have;
+        std::ifstream stamp_in(stamp);
+        if (stamp_in) std::getline(stamp_in, have);
+        if (std::filesystem::is_directory(target, ec) && have == want) continue;
+        if (std::filesystem::is_directory(target, ec)) std::filesystem::remove_all(target, ec);
+        if (ExtractZip(file.path(), target)) {
+            std::ofstream(stamp) << want;
+            std::cout << "[App] unpacked " << file.path().filename() << std::endl;
+        }
+    }
+    struct Mod { std::filesystem::path path; int priority; bool enabled; };
+    std::vector<Mod> mods;
+    auto add_mod = [&](const std::filesystem::path& dir) {
+        std::ifstream cfg(dir / "mod.json");
+        if (!cfg) return;
+        try {
+            nlohmann::json j; cfg >> j;
+            if (!j.value("enabled", true)) return;
+            mods.push_back({dir, j.value("priority", 0), true});
+        } catch (...) {}
+    };
+    if (std::filesystem::is_directory(unpacked, ec)) {
+        for (const auto& dir : std::filesystem::directory_iterator(unpacked, ec)) {
+            if (ec || !dir.is_directory()) continue;
+            if (std::filesystem::exists(dir.path() / "mod.json", ec)) add_mod(dir.path());
+            else for (const auto& child : std::filesystem::directory_iterator(dir.path(), ec))
+                if (!ec && child.is_directory()) add_mod(child.path());
+        }
+    }
+    for (const auto& dir : std::filesystem::directory_iterator(mods_dir, ec)) {
+        if (ec || !dir.is_directory() || dir.path().filename() == ".backup" ||
+            dir.path().filename() == ".unpacked") continue;
+        std::ifstream cfg(dir.path() / "mod.json");
+        if (!cfg) continue;
+        try {
+            nlohmann::json j; cfg >> j;
+            mods.push_back({dir.path(), j.value("priority", 0), j.value("enabled", true)});
+        } catch (...) {}
+    }
+    // Restore mods that are now disabled but were enabled before.
+    for (const auto& item : previous) {
+        const std::string name = item.get<std::string>();
+        const bool still_enabled = std::any_of(mods.begin(), mods.end(), [&](const Mod& m) {
+            return m.path.filename() == name && m.enabled;
+        });
+        if (!still_enabled) RestoreTree(backup_root / name, root);
+    }
+    std::sort(mods.begin(), mods.end(), [](const Mod& a, const Mod& b) {
+        return a.priority == b.priority ? a.path.filename() < b.path.filename() : a.priority < b.priority;
+    });
+    for (const auto& mod : mods) {
+        if (!mod.enabled) continue;
+        enabled_now.push_back(mod.path.filename().string());
+        const auto backup = backup_root / mod.path.filename();
+        const std::string mod_name = mod.path.filename().string();
+        CopyTree(mod.path / "files", root, backup, mod_name, owners, conflicts);
+        CopyTree(mod.path / "converted", root / "assets" / "extracted_data", backup, mod_name, owners, conflicts);
+        CopyTree(mod.path / "campaign", root / "assets" / "original" / "Campaign", backup, mod_name, owners, conflicts);
+        CopyTree(mod.path / "mainmenu", root / "assets" / "extracted_data" / "mainmenu", backup, mod_name, owners, conflicts);
+        std::cout << "[App] mod files: " << mod.path.filename() << std::endl;
+    }
+    std::ofstream(state_path) << nlohmann::json(enabled_now).dump(1);
+    std::ofstream(mods_dir / ".conflicts.log") << nlohmann::json(conflicts).dump(1);
+}
+} // namespace
+
 int main(int argc, char* argv[]) {
+    ApplyRuntimeFileMods();
     if (!HAL::Platform::Start(argc, argv)) return 0;
 #ifdef __ANDROID__
     PrintToLog();
@@ -1823,6 +2359,7 @@ int main(int argc, char* argv[]) {
     // Played with the fingers as with a mouse (hal/Touch), and the back
     // gesture is Escape (hal/Window) rather than the end of the game.
     HAL::Touch::Enable();
+    HAL::Pad::Enable();   // a handheld's sticks and buttons (Thor AoK)
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
     if (const char* storage = SDL_AndroidGetInternalStoragePath()) {
         const std::string run = std::string(storage) + "/game/build";
@@ -1858,7 +2395,7 @@ int main(int argc, char* argv[]) {
     launch.window.game_width = Core::Profile::Current().screen_width;
     launch.window.game_height = Core::Profile::Current().screen_height;
     // Presentation defaults: fullscreen, vsync, and never faster than kFpsCap.
-    launch.window.vsync = true;
+    launch.window.vsync = Core::Profile::Current().vsync;
     launch.window.fullscreen = true;
     ParseFlags(argc, argv, launch);
     g_script.clicks = launch.clicks;
@@ -1877,6 +2414,9 @@ int main(int argc, char* argv[]) {
     if (launch.verify_ticks > 0) {
         return Verify::Run(launch.verify_ticks);
     }
+    // THOR_DUAL=1 on a desktop: the top screen as the Thor shows it, with no
+    // interface (the deck itself needs Android's second screen).
+    if (std::getenv("THOR_DUAL") != nullptr) Thor::SetDual(true);
 
     // The menus open at their own 800x600; a game straight from the command
     // line at its own size, and the editor at its.
@@ -1908,15 +2448,26 @@ int main(int argc, char* argv[]) {
         std::cerr << "[App] Failed to open graphics.drs." << std::endl;
         return -1;
     }
+    HAL::TextureManager::Get().Init(window.GetSDLRenderer());
 
     // The game's fonts, from the CD, as LANGUAGE.DLL names them.
+    if (FILE* f = std::fopen("../fonts/msjh.ttf", "rb")) {
+        std::fclose(f);
+        Rendering::Text::SetGameFont("../fonts/msjh.ttf");
+    } else {
+        Rendering::Text::SetGameFont("../fonts/YaHei.ttf");
+    }
     Rendering::Text::Init(window.GetSDLRenderer(), "../original_game_1999/SYSTEM/FONTS");
 
     // The in-game interface art. Not fatal if absent -- the HUD falls back to
     // plain panels.
     HAL::GraphicCache::Get().OpenInterface("../assets/original/Data/interfac.drs");
+    HAL::GraphicCache::Get().ApplyLooseMods("../mods");
+    HAL::GraphicCache::Get().ApplyTerrainTextures("../assets/extracted_data/terrain_map.json");
     // Ground tiles: 21 sets of interchangeable 97x49 diamonds.
     HAL::GraphicCache::Get().OpenTerrain("../assets/original/Data/terrain.drs");
+    HAL::GraphicCache::Get().ApplyLooseMods("../mods");
+    HAL::GraphicCache::Get().ApplyTerrainTextures("../assets/extracted_data/terrain_map.json");
     // Where each player's colour ramp starts in the palette, from the dat.
     HAL::GraphicCache::Get().SetPlayerRamps(
         Core::ConfigManager::Get().PlayerRamps());
@@ -1926,6 +2477,7 @@ int main(int argc, char* argv[]) {
     if (!launch.mute && launch.screenshot_path.empty()) {
         Audio::Start("../assets/original/Data/sounds.drs",
                      HAL::GraphicCache::Get().InterfaceArchive());
+        HAL::Audio::OverlayLooseMods("../mods");
         HAL::Audio::SetVolume(static_cast<float>(Core::Profile::Current().sound_volume) / 10.0f);
         Audio::Music::SetVolume(Core::Profile::Current().music_volume);
     }
@@ -2038,7 +2590,9 @@ int main(int argc, char* argv[]) {
                 GameEnd end = GameEnd::Restart;
                 while (end == GameEnd::Restart) {
                     Net::Session offline;
+                    MenuTrace("before RunGame");
                     end = RunGame(window, renderer, request.setup, offline, launch, play);
+                    MenuTrace("after RunGame");
                     // Restarting a loaded game starts it over from its lobby.
                     if (end == GameEnd::Restart && !play.load_path.empty()) play.load_path.clear();
                 }
@@ -2047,7 +2601,9 @@ int main(int argc, char* argv[]) {
                 if (end == GameEnd::LoadMenu) {
                     Screens::OpenSavedGames();
                 } else {
+                    MenuTrace("before Open MainMenu");
                     Screens::Open(Screens::Id::MainMenu);
+                    MenuTrace("after Open MainMenu");
                 }
                 break;
             }

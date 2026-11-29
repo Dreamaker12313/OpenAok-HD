@@ -135,6 +135,24 @@ void PickUp(entt::registry& registry, entt::entity unit, entt::entity relic) {
     Units::Become(registry, unit, bearer);
 }
 
+
+
+} // namespace
+
+bool Drop(entt::registry& registry, entt::entity unit) {
+    auto* bearer = registry.try_get<Components::RelicBearer>(unit);
+    if (bearer == nullptr) return false;
+    const entt::entity relic = bearer->relic;
+    if (!registry.valid(relic)) return false;
+    const auto pos = registry.get<Components::Transform>(unit).position;
+    registry.emplace_or_replace<Components::Transform>(
+        relic, Components::Transform{pos, pos});
+    registry.get_or_emplace<Components::Owner>(relic).player_id = Core::PLAYER_GAIA;
+    registry.remove<Components::RelicBearer>(unit);
+    Units::Become(registry, unit, bearer->was_unit);
+    return true;
+}
+
 void HandIn(entt::registry& registry, entt::entity unit, entt::entity monastery) {
     const auto bearer = registry.get<Components::RelicBearer>(unit);
     auto& shrine = registry.get_or_emplace<Components::RelicShrine>(monastery);
@@ -149,8 +167,6 @@ void HandIn(entt::registry& registry, entt::entity unit, entt::entity monastery)
         Players::AddResource(*player, kRelicsCaptured, Core::Fixed32(1));
     }
 }
-
-} // namespace
 
 bool CanFetch(const entt::registry& registry, entt::entity unit, entt::entity relic) {
     if (!registry.valid(relic) || !registry.all_of<Components::Transform>(relic)) return false;

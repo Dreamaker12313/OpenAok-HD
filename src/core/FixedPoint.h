@@ -33,7 +33,16 @@ public:
         return Fixed32(static_cast<int64_t>(num / other.value), true);
     }
 
+#if __cplusplus >= 202002L
     auto operator<=>(const Fixed32&) const = default;
+#else
+    bool operator==(const Fixed32& o) const { return value == o.value; }
+    bool operator!=(const Fixed32& o) const { return value != o.value; }
+    bool operator<(const Fixed32& o) const { return value < o.value; }
+    bool operator<=(const Fixed32& o) const { return value <= o.value; }
+    bool operator>(const Fixed32& o) const { return value > o.value; }
+    bool operator>=(const Fixed32& o) const { return value >= o.value; }
+#endif
 
     // For rendering only.
     float ToFloat() const {

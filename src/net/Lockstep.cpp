@@ -240,7 +240,8 @@ void Pump(Session& session) {
             HAL::Net::Send(peer.connection, Welcome(session, peer.seat));
             session.peers.push_back(std::move(peer));
         }
-        std::erase_if(session.arriving, [](const Peer& p) { return p.seat != 0 || p.connection.closed; });
+        session.arriving.erase(std::remove_if(session.arriving.begin(), session.arriving.end(),
+        [](const Peer& p) { return p.seat != 0 || p.connection.closed; }), session.arriving.end());
         if (static_cast<int>(session.peers.size()) + 1 >= session.expected) {
             Broadcast(session, Start(), 0);
             Begin(session);
@@ -269,7 +270,8 @@ void Pump(Session& session) {
         }
     }
     if (lost && session.role == Role::Host) {
-        std::erase_if(session.peers, [](const Peer& p) { return p.connection.closed; });
+        session.peers.erase(std::remove_if(session.peers.begin(), session.peers.end(),
+        [](const Peer& p) { return p.connection.closed; }), session.peers.end());
     }
     for (Peer& peer : session.peers) HAL::Net::Pump(peer.connection);
 }

@@ -1,3 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">OpenAoK</string>
+    <string name="app_name">Thor AoK</string>
+    <string name="deck_idle">Start a game on the top screen</string>
+    <string name="deck_wood">WOOD</string>
+    <string name="deck_food">FOOD</string>
+    <string name="deck_gold">GOLD</string>
+    <string name="deck_stone">STONE</string>
+    <string name="deck_pop">POP</string>
+    <string name="deck_nothing">Nothing selected</string>
+    <string name="deck_idle_villager">Villager</string>
+    <string name="deck_idle_military">Army</string>
+    <string name="deck_idle_caption">IDLE</string>
+    <string name="deck_town_center">Town Center</string>
+    <string name="deck_age_up">Next age</string>
+    <string name="deck_delete">Delete</string>
+    <string name="deck_delete_confirm">Sure? Tap again</string>
+    <string name="deck_menu">Menu</string>
+    <string name="deck_tab_commands">Commands</string>
+    <string name="deck_tab_goto">Go to</string>
+    <string name="deck_tab_game">Game</string>
+    <string name="deck_objectives">Objectives</string>
+    <string name="deck_techtree">Tech tree</string>
+    <string name="deck_stats">Statistics</string>
+    <string name="deck_clock">Game time</string>
+    <string name="deck_flare">Flare</string>
+    <string name="deck_to_selection">Find unit</string>
+    <string name="deck_speed">Speed</string>
+    <string name="deck_map_normal">MAP</string>
+    <string name="deck_map_combat">WAR</string>
+    <string name="deck_map_economic">ECO</string>
+    <string name="deck_alert">ALERT</string>
+    <string name="deck_group_hint">Empty group. Select units, then hold this button to store them. A tap picks the group, a second tap looks at it.</string>
+    <string name="deck_goto_empty">Your buildings appear here</string>
+    <string name="deck_placing">Tap the top screen to place the building</string>
+    <string name="launch_need">Thor AoK plays from the data of Age of Empires II HD (Steam). On a PC or Mac, run the converter (python3 android/package.py --hd &lt;Age2HD folder&gt;), copy the OpenAoK-data folder it makes to this device (the SD card is fine), then choose that folder. The README has the steps.</string>
+    <string name="launch_newer">This version of Thor AoK needs newer game data than the copy on this device. Make the OpenAoK-data folder again with this release and choose it.</string>
+    <string name="launch_ready">Game data found and checked. The map plays on the top screen, the command deck on the bottom screen.</string>
+    <string name="choose_folder">Choose data folder</string>
+    <string name="play">Play</string>
+    <string name="play_anyway">Play anyway</string>
+    <string name="reading">Reading the folder…</string>
+    <string name="copying" formatted="true">Copying the game data…  %1$d / %2$d MB</string>
 </resources>

@@ -1,182 +1,96 @@
-# OpenAokHD v1.5
+# OpenAokHD 1.7
 
-![DLC 文明特色兵种](docs/images/dlc-units.jpg)
+**A native Android port of *Age of Empires II: HD Edition*, running from your own HD data.**
 
-![HD 开场过场](docs/images/hd-intro.png)
+Built on the [OpenAoK](https://github.com/Zaydme/openaok) engine, with the interface and controls rebuilt for Android touch screens and 16:9 / 18:9 phones.
 
-> 当前版本：**v1.5**（对比 v1.2 `xmusic3` 基线）。完整修复与新增列表见
-> [CHANGELOG-v1.5.md](CHANGELOG-v1.5.md)。
+![OpenAokHD 1.7 in game](screenshots/hud-1080.jpg)
 
-## v1.5 亮点
+## New in 1.7
 
-- 31 个文明与 DLC 特色兵种全部可生产、升级，官方图标与头像修复。
-- HD `intro.slp` 32 位 SLP 解码，开场过场与中文旁白。
-- 中文战役、教程、场景、嘲讽语音完整接入，可切中/英。
-- HUD 命令区、小地图按钮、框选、驻扎、弹道、攻击动画集中修复。
-- 历史页 31 文明官方文本与插图；中文 UTF-8 修复。
-- 标题思源宋体、正文 Sarasa Fixed SC、剧情霞鹜文楷。
+### DE-style separated HUD
 
----
+- Dark-glass top bar, selection panel, command panel and control-group panel.
+- The whole HUD scales from an 864-height reference on 1080p screens; text, icons, buttons and hit boxes scale with it.
+- A 5×3 square command grid fills the right panel.
+- Control groups sit between the selection panel and the command panel, in two 4×2 rows.
+- The minimap button rail is centred between the minimap well and the selection panel.
+- The same layout and full functionality are kept at 864 / 768 / 600 / 1080.
+- Drawing rectangles and touch hit boxes share one set of coordinates.
 
-**[简体中文](README.zh-CN.md)** | [English](README.md)
+### HD main menu
 
-# OpenAokHD
+- The HD wooden-house, banner, shield and parchment main menu.
+- Single player, tutorial, history, multiplayer, map editor, options, mod manager and exit.
+- Chinese labels and descriptions laid out for the 800×600 logical menu and wider windows.
 
-**A native Android port of *Age of Empires II: HD Edition*, with touch controls — based on OpenAoK + Thor AoK.**
-
-OpenAokHD runs from the player's own **Age of Empires II: HD Edition (2013)** data on Android arm64.
-It supports 31 civilizations, the original, The Conquerors and the HD expansions, and adds a touch command deck for dual-screen handhelds such as the AYN Thor.
-
-> This repository contains **no game data**. You need your own copy of *Age of Empires II: HD Edition*.
-> Not affiliated with, endorsed by or sponsored by Microsoft / Forgotten Empires.
-
----
+![HD main menu](screenshots/hd-main-menu.jpg)
 
 ## Features
 
-### Game content
-
-- **31 civilizations** (including the HD DLC civilizations; Gaia is counted separately)
-- Campaign entries for **The Age of Kings / The Conquerors / African Kingdoms / Rise of the Rajas / The Forgotten**
-- HD DLC campaigns converted from `.cpx2` / `.aoe2campaign` into the engine's `.cpx`
-- The Conquerors and HD random maps, plus real-world maps
-- The 18 loose official HD random-map scripts (`Green Arabia`, the `es_*` set) are loaded from the data pack
-- The Conquerors / HD expansion AI files (`gamedata_x1`, `gamedata_x2`) are included in the data pack
-- Chinese UI, unit, technology and civilization names
-- Chinese line breaking by character, white text with an eight-direction black outline
-
-### HD interface
-
-- Decodes the HD **32-bit SLP** files (`main_32.slp`, `xcam*_32.slp`, `scr*_32.slp`, …)
-- HD backgrounds for the main menu, campaign book, campaign maps and custom campaign pages
-- HD backgrounds are drawn as a separate layer while the original button/sign frames are kept, so replacing art does not break buttons
-- Campaign maps use each DLC's own `*_campaign_render.jpg` / `maps/*.jpg`
-- *The Forgotten* uses its official campaign-map art: 7 campaign pages with map backgrounds, 3D markers, hover descriptions and real `.cpx` mission text
-
-### HD in-game interface
-
-- A native **1280×720** interface layout for 16:9 frames (1688×768 on the Thor), instead of stretching the 800×600 layout
-- DE-style split bottom bar: building/command panel + unit panel on the left, a separate minimap block on the right
-- The minimap borrows each civilisation's own bottom-panel material and has an independent wooden frame
-- Centred age label, re-aligned resource bar and top-right buttons
-- Pause menu keeps the game visible behind it (no full-screen black panel)
-
-### Android / touch
-
-- arm64 Android 29+
-- Dual screen: map on the top screen, touch command deck on the bottom screen
-- Single-screen devices fall back to the original layout
-- Data import: pick the `OpenAoK-data` folder; the app verifies the manifest and copies it into private storage
-- App name **OpenAokHD**, king-portrait rounded icon
-
----
-
-## Data pack
-
-The repository does **not** include game data. Generate it on your PC:
-
-```sh
-python3 -m pip install pillow numpy
-python3 android/package.py --hd "/path/to/Age2HD"
-```
-
-Output:
-
-```text
-android/build/OpenAoK-data/
-```
-
-Then:
-
-1. Copy `OpenAoK-data` to the phone (SD card or internal storage).
-2. Start OpenAokHD.
-3. Choose the `OpenAoK-data` folder.
-4. Wait for verification/copying, then play.
-
-The pack is about **1 GB** and contains:
-
-- HD graphics, sounds, terrain and language files
-- DLC civilizations and unit data
-- 15 HD campaigns (4 African, 4 Rajas, 7 Forgotten)
-- HD interface backgrounds and campaign illustrations
-
----
+- HD `Data/*.drs` data: graphics, interface, sounds, terrain and strings.
+- Official HD AI:
+  - the standard AI from `gamedata.drs`;
+  - scenario-embedded `.per` scripts;
+  - DLC campaign AI compilation and execution;
+  - automatic fallback to the standard AI when a scenario has no usable rules.
+- Campaigns and DLC campaigns:
+  - scenario triggers, objectives, diplomacy and AI Script Goal;
+  - DLC scenario descriptions and sketch illustrations;
+  - fixes for campaign crashes and the main-menu freeze on exit.
+- Touch controls:
+  - tap, box select and long press;
+  - Shift add/remove from control groups;
+  - complete hit areas for commands, groups, top bar, minimap and selection paging.
+- Chinese interface and in-game text, with CJK-aware wrapping.
 
 ## Building
 
-### Android
-
-Requirements:
-
-- Android SDK + NDK (arm64)
-- CMake / Ninja
-- The included `android/` Gradle project
+Requirements: Android SDK, NDK 28, JDK 21 and CMake.
 
 ```sh
 cd android
-./gradlew assembleDebug
+./gradlew assembleRelease
 ```
 
-The APK is written to `android/app/build/outputs/apk/debug/`.
+The app needs a copy of *Age of Empires II: HD Edition* that you own. Convert the data on a PC or Mac:
 
-> Sign release builds with your own key. Never commit `local.properties`, `*.jks` or `build/` output.
+```sh
+python3 android/package.py --hd "<Steam>/steamapps/common/Age2HD"
+```
 
-### Desktop
+Copy the generated `OpenAoK-data` folder to the device, then choose it in the app and grant access. No game data is included in this repository.
+
+The desktop build still follows upstream OpenAoK:
 
 ```sh
 ./build.sh
 cd build && ./OpenAoK
 ```
 
-The desktop build is mainly for debugging engine logic; the Android touch deck is enabled only in Android builds.
-
----
-
-## Source layout
+## Layout
 
 ```text
-src/
-  ai/            computer players
-  core/          rules, maps, input
-  ecs/           units, buildings, combat, triggers
-  hal/           SDL, window, SLP, audio, networking
-  rendering/     map, units, UI, text
-  screens/       main menu, campaigns, setup, dialogs
-  scenario/      scenario and campaign I/O
-  save/          saved games
-tools/data/      HD data conversion, SLP/DRS/campaign tools
-android/         Android project and data packaging
-third_party/     SDL2, genieutils, FreeType, etc.
+src/           engine and interface
+src/ai/        AI script parser and runtime
+src/ecs/       simulation, triggers, units and buildings
+src/rendering/ HUD and world renderer
+src/screens/   main menu, campaigns and options
+tools/         data conversion and checks
+docs/          documentation and 1.7 notes
+android/       Android project and packaging
+third_party/   third-party sources
 ```
 
-HD conversion tools:
+## Version
 
-- `tools/data/convert_hd.py` — HD data layout conversion
-- `tools/data/extract_interface_data.py` — interface/campaign resource index
-- `tools/data/convert_dlc_campaigns.py` — HD DLC campaign conversion
-- `tools/data/slp.py` — 8-bit SLP reader/writer
-- `tools/data/encode_rect_slp.py` — RGB image to 8-bit SLP
-- `tools/data/slp32.cpp` — 32-bit HD SLP to PPM
+- Version name: `1.7`
+- Version code: `381`
+- Release APK: `OpenAokHD-1.7.apk`
+- Changelog: [CHANGELOG-1.7.md](CHANGELOG-1.7.md)
 
----
+## Licence
 
-## Known limitations
+The code follows the repository's `LICENSE`. Game data, graphics, sounds and text remain the property of Microsoft / Xbox Game Studios; no game data is distributed here.
 
-- **Base / Conquerors campaign intros**: the `.MM` slideshow is still handled through the mission page + manual replay; full automatic `.MM` playback is not finished.
-- **Forgotten / DLC voice-over**: Chinese narration exists for the base game and The Conquerors; the HD expansions do not have a complete Chinese dub.
-- **Official random-map scripts**: the 18 loose `.rms` files are listed and loaded, but not every HD script keyword is guaranteed to be supported by the parser.
-- **HD unit art** is still the 2013 HD 8-bit SLP; the Definitive Edition 32-bit unit assets are not decoded.
-- The Forgotten campaign pages use official HD screenshots cropped into the data pack because the 2013 HD build has no separate static module art.
-- The data pack is about 1 GB, so the first import is slow.
-
----
-
-## License and credits
-
-- Engine based on [OpenAoK](https://github.com/Zaydme/openaok) (C++20 / SDL2)
-- Thor dual-screen/touch work based on **Thor AoK**
-- 32-bit SLP decoding uses [genieutils](https://github.com/Tapsa/genieutils)
-- SLP/DRS format references [openage](https://github.com/SFTtech/openage)
-- *Age of Empires II* is copyright Microsoft / Forgotten Empires
-
-See `LICENSE` for the code license and `THIRD_PARTY_NOTICES.md` for third-party components.
+Not affiliated with, endorsed by or sponsored by Microsoft or Xbox Game Studios.

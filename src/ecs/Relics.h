@@ -26,6 +26,8 @@ bool CanDeposit(const entt::registry& registry, entt::entity unit, entt::entity 
 // Leaves the relics `building` holds on the ground beside it -- it is being
 // torn down.
 void Release(entt::registry& registry, entt::entity building);
+// Puts the relic a monk carries back on the ground at the monk's feet.
+bool Drop(entt::registry& registry, entt::entity unit);
 
 // How many relics a building holds.
 int Held(const entt::registry& registry, entt::entity building);

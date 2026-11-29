@@ -40,9 +40,16 @@ void Init();
 
 // Each readies its screen; Screens::Open shows it.
 void PrepareBook();
+// The .MM show the last campaign-map click asked for, if any.
+bool TakePendingSlide(std::string& name);
+void SetIntroError(const std::string& text);
 void PrepareMap(int number, bool from_main_menu);
 void PrepareSelect();
 void PrepareCustom();
+void PrepareConquerors();
+void PrepareDlc();
+void OpenDlc(int module);
+void ShowDlcMap();
 void PrepareCampaignEditor();
 // The custom campaigns: the campaign files that are none of the game's five.
 std::vector<std::string> CustomCampaigns();

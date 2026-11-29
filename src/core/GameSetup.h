@@ -58,8 +58,31 @@ inline constexpr MapSize kMapSizes[] = {
 inline constexpr const char* kMapScripts[] = {
     "Arabia", "Archipelago", "Baltic", "Black Forest", "Coastal", "Continental",
     "Crater Lake", "Fortress", "Gold Rush", "Highland", "Islands", "Mediterranean",
-    "Migration", "Rivers", "Team Islands"};
+    "Migration", "Rivers", "Team Islands",
+    // The Conquerors'.
+    "Scandinavia", "Mongolia", "Salt Marsh", "Yucatan", "Arena", "Oasis",
+    "Ghost Lake", "Nomad",
+    // The HD expansions'.
+    "Acropolis", "Budapest", "Cenotes", "City of Lakes", "Golden Pit", "Hideout",
+    "Hill Fort", "Lombardia", "Steppe", "Valley", "MegaRandom", "Hamburger",
+    // The official HD random-map scripts beside the game data.
+    "Green Arabia", "Green Arabia [Newbie]", "Green Arabia [Plain]", "es_canals_v2",
+    "es_capricious_v2", "es_dingos_v2", "es_graveyards_v2", "es_metropolis_v2",
+    "es_moats_v2", "es_paradiseisland_v2", "es_pilgrims_v2", "es_prairie_v2",
+    "es_seasons_v2", "es_sherwood_forest_v2", "es_sherwood_heroes_v2",
+    "es_shipwreck_v2", "es_team_glaciers_v2", "es_the_unknown_v2"};
 constexpr int kMapScriptCount = static_cast<int>(sizeof(kMapScripts) / sizeof(kMapScripts[0]));
+
+// LANGUAGE.DLL's name of a civilisation, by its dat id. The first eighteen are
+// contiguous from 10231; the HD expansions' are later, in their own block.
+inline int CivNameId(int civ) {
+    static constexpr int kNames[] = {
+        10230, 10231, 10232, 10233, 10234, 10235, 10236, 10237, 10238, 10239,
+        10240, 10241, 10242, 10243, 10244, 10245, 10246, 10247, 10248,
+        10289, 10290, 10291, 10292, 10293, 10294, 10295, 10296, 10297, 10298,
+        10299, 10300, 10301};
+    return civ >= 0 && civ < static_cast<int>(sizeof(kNames) / sizeof(kNames[0])) ? kNames[civ] : 10230;
+}
 
 // A year of game time, as the Wonder and relic countdowns and a time limit
 // count it.
@@ -116,6 +139,17 @@ struct GameSetup {
     // (`resources` DeathMatch). The game type, not only the stockpiles: the
     // computer players' scripts and the Castle's Spies read it.
     bool death_match = false;
+    // The Conquerors' game types, besides the victory kind above: a race to
+    // the first finished Wonder, and a game each player starts with a Wonder
+    // and loses when it is destroyed.
+    bool wonder_race = false;
+    bool defend_wonder = false;
+    bool king_of_the_hill = false;
+    // Single-player mode entries beyond the Conquerors set.
+    bool relic_victory = false;
+    bool treaty = false;
+    bool sudden_death = false;
+    bool supreme_king = false;
     // The computer players' difficulty, 0 hardest to 4 easiest, in the
     // lobby list's order.
     int difficulty = 3;

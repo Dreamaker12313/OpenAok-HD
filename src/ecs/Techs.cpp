@@ -4,6 +4,7 @@
 
 #include "core/GameSetup.h"
 #include "core/Rules.h"
+#include "core/ConfigManager.h"
 #include "ecs/Effects.h"
 #include "ecs/Players.h"
 #include "ecs/Score.h"
@@ -123,6 +124,71 @@ void Start(entt::registry& registry, Core::PlayerId player_id, int starting_age,
             }
         }
     }
+    // The dat keeps each civilisation's castle unique unit behind a free
+    // "make avail" technology. The castle's own tech (266) is only researched
+    // when a castle is finished, which used to leave every civ without its
+    // unique unit entirely. Enable that unit from the start; it still needs a
+    // castle to train.
+    {
+        const auto& techs = R::Get().techs;
+        for (int id = 0; id < static_cast<int>(techs.size()); ++id) {
+            const R::TechRules& tech = techs[id];
+            if (!tech.valid || (tech.civ >= 0 && tech.civ != player->civ) || tech.location >= 0) continue;
+            const R::Effect* effect = R::EffectById(tech.effect);
+            if (effect == nullptr) continue;
+            bool unique_unit_or_building = false;
+            for (const R::EffectCommand& c : effect->commands) {
+                if (c.type != R::EffectType::EnableUnit || c.a < 0) continue;
+                const R::UnitRules* unit = R::Unit(c.a);
+                if (unit == nullptr) continue;
+                // Castle unique units, and civilisation-specific buildings
+                // such as the Portuguese Feitoria. DLC units sometimes carry
+                // train_loc only in the interface table.
+                int train_loc = unit->train_loc;
+                if (train_loc < 0) {
+                    if (const auto* ui = Core::ConfigManager::Get().GetUnitInterface(c.a);
+                        ui != nullptr) train_loc = ui->train_location;
+                }
+                if (train_loc == 82) {
+                    unique_unit_or_building = true;
+                    break;
+                }
+            }
+            if (unique_unit_or_building) Effects::Apply(registry, player_id, tech.effect);
+        }
+    }
+    // Khmer's Ballista Elephant is a Castle unit; the expansion data's
+    // generic make-avail technology is not applied by the dat walk above.
+    const std::string civ_name = Core::ConfigManager::Get().GetCivName(player->civ);
+    if (player->civ == 28 || civ_name == "Khmer" || civ_name == "高棉") {
+        for (int id : {1120, 1122}) {
+            if (id < static_cast<int>(player->units.size())) {
+                player->units[id].enabled = true;
+                player->units[id].train_loc = 82;
+            }
+        }
+    }
+    // Vietnam's Battle Elephant and Imperial Skirmisher hang off expansion
+    // availability technologies the generic dat walk does not start.
+    if (player->civ == 31 || civ_name == "Vietnamese" || civ_name == "越南") {
+        if (player->techs[630].state != Players::TechState::Done) {
+            Research(registry, *player, 630);   // Battle Elephant (make avail)
+        }
+        for (int id : {1132, 1134}) {
+            if (id < static_cast<int>(player->units.size())) player->units[id].enabled = true;
+        }
+        for (int id : {631, 655}) {             // Elite Battle Elephant, Imperial Skirmisher
+            if (player->techs[id].state == Players::TechState::Disabled) {
+                player->techs[id].state = Players::TechState::Locked;
+            }
+        }
+    }
+
+    // Scorpions are a Castle Age Siege Workshop unit in the HD data; the
+    // old "Scorpion" research button is a leftover that must not appear.
+    if (player->units.size() > 279) player->units[279].enabled = true;
+    if (player->techs.size() > 94) player->techs[94].state = Players::TechState::Done;
+
     Cascade(registry, player_id);
 
     // Up to the lobby's starting age, researching each age in turn.
@@ -154,6 +220,18 @@ bool Available(const entt::registry& registry, Core::PlayerId player_id, int tec
         return false;
     }
     if (player->techs[tech_id].state != Players::TechState::Locked) return false;
+    if (player->civ == 31 && (tech_id == 631 || tech_id == 655)) {
+        const int age = Players::Resource(*player, R::Res::CurrentAge).ToInt();
+        return age >= (tech_id == 631 ? 2 : 3);
+    }
+    // Every civilisation's two Castle unique technologies: their dat
+    // prerequisite chain is not resolved by the generic walk. The Castle
+    // button 7 is the Castle-Age tech and button 8 the Imperial one.
+    if (tech->location == 82 && tech->civ == player->civ &&
+        (tech->button == 7 || tech->button == 8)) {
+        const int age = Players::Resource(*player, R::Res::CurrentAge).ToInt();
+        return age >= (tech->button == 7 ? 2 : 3);
+    }
     return RequirementsMet(*player, *tech);
 }
 

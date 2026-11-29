@@ -17,6 +17,7 @@
 #include "ecs/Players.h"
 #include "ecs/Population.h"
 #include "ecs/Score.h"
+#include "ecs/Triggers.h"
 #include "ecs/Techs.h"
 #include "ecs/Vision.h"
 #include "ecs/components/Building.h"
@@ -373,8 +374,16 @@ bool Test(Turn& turn, const Script::Expr& e) {
     case Fact::False: return false;
 
     // --- The rules' own memory.
-    case Fact::Goal:
-        return a[0] > 0 && a[0] < Lang::kGoals && mind.goals[static_cast<size_t>(a[0])] == a[1];
+    case Fact::Goal: {
+        if (a[0] <= 0 || a[0] >= Lang::kGoals) return false;
+        // A scenario's "AI Script Goal" effect sets the same numbered goal the
+        // rules read; the script's own set-goal can override it.
+        if (turn.registry != nullptr &&
+            ECS::Triggers::GoalRaised(*turn.registry, turn.player, a[0])) {
+            return a[1] == 1;
+        }
+        return mind.goals[static_cast<size_t>(a[0])] == a[1];
+    }
     case Fact::SharedGoal:
         return turn.brains != nullptr && a[0] >= 0 && a[0] < Lang::kSharedGoals &&
                turn.brains->shared_goals[static_cast<size_t>(a[0])] == a[1];
@@ -522,6 +531,9 @@ bool Test(Turn& turn, const Script::Expr& e) {
         return world != nullptr && Compare(Count(turn, world->all[turn.player].buildings, a[0]), a[1], a[2]);
     case Fact::BuildingTypeCountTotal:
         return world != nullptr && Compare(Count(turn, world->all[turn.player].buildings_total, a[0]), a[1], a[2]);
+    case Fact::UpPendingObjects:   // foundations not yet finished
+        return world != nullptr && Compare(Count(turn, world->all[turn.player].buildings_total, a[1]) -
+                                               Count(turn, world->all[turn.player].buildings, a[1]), a[2], a[3]);
 
     case Fact::UnitAvailable:       return UnitCheck(turn, a[0], Check::Available, false);
     case Fact::CanAffordUnit:       return UnitCheck(turn, a[0], Check::Afford, false);
@@ -587,6 +599,11 @@ bool Test(Turn& turn, const Script::Expr& e) {
     case Fact::CanSpyWithEscrow:
         return Owned(turn) && Things::SpyAt(*turn.registry, *turn.census, *turn.mind, turn.player, true) != entt::null;
 
+    case Fact::HoldRelics:
+    case Fact::HoldKohRuin:
+    case Fact::UpCompareGoal:
+    case Fact::UpRemainingBoarAmount:
+        return false;
     case Fact::COUNT: break;
     }
     return false;

@@ -63,6 +63,9 @@ enum Font : int {
 // Opens every face in the table. `font_dir` holds the CD's fonts; Arial comes
 // from the system. False only if no face at all could be opened.
 bool Init(SDL_Renderer* renderer, const std::string& font_dir);
+// Use one font file for every game font family (e.g. a CJK UI font).
+void SetGameFont(const std::string& path);
+void Reload();
 
 // The cell height of one line, and the baseline's depth into it, in pixels.
 int Height(int font);

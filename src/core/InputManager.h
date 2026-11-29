@@ -10,6 +10,7 @@ namespace Rendering { class Renderer; }
 namespace Core {
 
 class InputManager {
+    friend struct ThorAccess;   // thor/Thor.cpp: the deck's commands
 public:
     static InputManager& Get() {
         static InputManager instance;
@@ -17,6 +18,11 @@ public:
     }
 
     void ProcessEvent(const SDL_Event& event, ECS::Simulation& sim, Rendering::Renderer& renderer);
+    // A touch-screen right tap on the world: give the selected units a move
+    // order at that screen point. Used when the platform's mouse bridge does
+    // not carry the secondary button.
+    void TouchOrder(ECS::Simulation& sim, Rendering::Renderer& renderer, float x, float y);
+    void RightClick(ECS::Simulation& sim, Rendering::Renderer& renderer, float x, float y);
 
     // The most the player may select at once: the original's forty, or no
     // limit (Profile::Options::no_selection_limit).
@@ -34,6 +40,11 @@ public:
         return out.w > 2 && out.h > 2;
     }
     void Update(Rendering::Renderer& renderer, float dt_seconds, int win_w, int win_h);
+    // Drop a drag left over from a previous screen or game.
+    void ResetDrag();
+    // Back out of whatever is half done: a box select, a building being
+    // placed, a wall drag, a pending order, or the build menu.
+    void Cancel();
 
     // How fast the arrow keys, the screen's edges and the stick scroll the
     // map, in screen pixels a second, at the Options' Scroll Speed (0 slow
@@ -85,6 +96,14 @@ public:
     // Whether the player is choosing a building's gather point: the panel
     // then offers only to remove it, or to give up.
     bool ChoosingGatherPoint() const { return pending_order == PendingOrder::GatherPoint; }
+    // True once after a building was placed: the same touch must not also be
+    // handled as a world tap.
+    bool AttackMoveMode() const { return attack_move_mode; }
+    bool ConsumeJustPlaced() {
+        const bool placed = just_placed;
+        just_placed = false;
+        return placed;
+    }
 
     // The mouse, in the game's own pixels.
     int MouseX() const { return current_mouse_x; }
@@ -98,6 +117,7 @@ private:
     // inside the minimap well. Used by the click and the drag that follows it,
     // so holding the button scrubs the view.
     void MinimapJump(Rendering::Renderer& renderer, ECS::Simulation& sim, int mx, int my);
+    bool MinimapButtonClick(ECS::Simulation& sim, Rendering::Renderer& renderer, float x, float y);
 
     bool is_dragging = false;
     bool minimap_dragging = false;
@@ -123,6 +143,7 @@ private:
 
     // Building placement: the build button's dat unit id.
     bool placing_building = false;
+    bool just_placed = false;
     int building_to_place = -1;
     // A wall is placed by a drag: pressed on its first tile, released on its
     // last, and laid along the line between by one order.
@@ -133,7 +154,7 @@ private:
     // A standing order waiting for its target: the next click in the world
     // names the point to patrol to, or the unit to guard or follow.
     enum class PendingOrder : uint8_t { None, Patrol, Guard, Follow, Garrison, Repair, Flare,
-                                        Convert, Heal, Unload, GatherPoint };
+                                        Convert, Heal, Unload, GatherPoint, AttackGround };
     PendingOrder pending_order = PendingOrder::None;
     // Gives the pending order at world point (x, y) to the player's selected
     // units, and clears it.
@@ -149,6 +170,10 @@ private:
     // Where the idle villager button last left off, so each press finds the
     // next one.
     entt::entity last_idle = entt::null;
+    int last_minimap_button = -1;
+    uint32_t last_minimap_button_at = 0;
+    bool idle_military_next = false;
+    bool attack_move_mode = false;
     void NextIdleVillager(ECS::Simulation& sim, Rendering::Renderer& renderer);
 
     // Does what pressing a command button does. `times` is how many a
@@ -165,9 +190,23 @@ private:
     // Control groups: Ctrl and a digit makes one of the selection, the digit
     // selects it, and Shift with the digit adds it to the selection.
     void AssignGroup(ECS::Simulation& sim, int group);
+    void CancelGroup(ECS::Simulation& sim, int group);
+    int SelectedGroup(ECS::Simulation& sim) const;
+    void SyncGroupEdit(ECS::Simulation& sim);
     void SelectGroup(ECS::Simulation& sim, int group, bool add, Rendering::Renderer& renderer);
     int last_group = 0;
     uint32_t last_group_at = 0;
+    int group_pressed = -1;
+    uint32_t group_pressed_at = 0;
+    int last_long_group = -1;
+    int group_edit = 0;
+    entt::entity last_tap_unit = entt::null;
+    int last_tap_kind = -1;
+    // The kind last selected by a double tap: one more click on it clears the
+    // whole group.
+    int group_select_kind = -1;
+    float last_tap_x = 0.0f, last_tap_y = 0.0f;
+    uint32_t last_tap_at = 0;
     static constexpr uint32_t kDoubleTapMs = 500;
     // Centres the view on a world position.
     void LookAt(Rendering::Renderer& renderer, float wx, float wy);

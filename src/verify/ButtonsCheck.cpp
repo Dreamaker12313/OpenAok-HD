@@ -47,7 +47,7 @@ struct Found {
 };
 
 Found Button(ECS::Simulation& sim, Kind kind, SDL_Keycode key) {
-    Rendering::UIRenderer::Command cmds[Rendering::UIRenderer::kCommandSlots];
+    Rendering::UIRenderer::Command cmds[Rendering::UIRenderer::kCommandSlots]{};
     const int n = Rendering::UIRenderer::BuildCommands(sim, 1024, 768, cmds,
                                                        Rendering::UIRenderer::kCommandSlots);
     SDL_KeyboardEvent press{};

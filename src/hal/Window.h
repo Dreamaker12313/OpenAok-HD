@@ -12,6 +12,8 @@
  */
 
 namespace HAL {
+void ObserveInput(const SDL_Event& event);
+bool TouchMode();
 
 // The screen sizes offered, smallest first.
 struct ScreenSize {
@@ -55,6 +57,13 @@ public:
 
     // Starts a frame: everything after this draws into the game's frame.
     void BeginFrame();
+    // World pass: optionally renders into a lower-resolution scene target.
+    // The following UI pass must call EndWorld(), then draws into the
+    // logical frame at game_w x game_h.
+    void BeginWorld();
+    void EndWorld();
+    void SetWorldScale(float scale);
+    float WorldScale() const { return world_active ? scene_scale : 1.0f; }
     void Clear(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255);
     // Shows the frame in the window, scaled to fit and letterboxed.
     void Present();
@@ -97,6 +106,11 @@ private:
     SDL_Window*   window   = nullptr;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture*  frame    = nullptr;
+    SDL_Texture*  scene    = nullptr;
+    int scene_w = 0;
+    int scene_h = 0;
+    float scene_scale = 1.0f;
+    bool world_active = false;
     int game_w = 1024;
     int game_h = 768;
     bool held_mouse = false;

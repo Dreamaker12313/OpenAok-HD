@@ -2,6 +2,7 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
 #include <iostream>
+#include <fstream>
 
 namespace HAL {
 
@@ -27,6 +28,8 @@ bool TextureManager::LoadTexture(const std::string& id, const std::string& filep
     unsigned char* pixels = stbi_load(filepath.c_str(), &width, &height, &channels, 4);
     if (!pixels) {
         std::cerr << "[HAL] Unable to load image " << filepath << "! stb_image Error: " << stbi_failure_reason() << std::endl;
+        std::ofstream log("/dev/null", std::ios::app);
+        if (log) log << "IMAGE FAIL: " << filepath << " | " << stbi_failure_reason() << "\n";
         return false;
     }
 

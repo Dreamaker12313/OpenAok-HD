@@ -44,7 +44,7 @@ bool CheckHelp() {
         auto all = reg.view<ECS::Components::Selectable>();
         for (auto e : all) all.get<ECS::Components::Selectable>(e).is_selected = e == villager;
         auto help = [&](auto match) {
-            UI::Command cmds[UI::kCommandSlots];
+            UI::Command cmds[UI::kCommandSlots]{};
             const int n = UI::BuildCommands(sim, 1024, 768, cmds, UI::kCommandSlots);
             for (int i = 0; i < n; ++i) {
                 if (match(cmds[i])) return UI::CommandHelp(sim, cmds[i]);

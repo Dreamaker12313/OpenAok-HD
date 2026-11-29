@@ -525,6 +525,9 @@ void Notice(State& s, const std::string& text) {
 void Layout(State& s) {
     Frame& f = s.frame;
     const int W = s.w, H = s.h;
+    // The editor's controls are authored at 600 rows. Scale them with the
+    // frame so they stay visible and reachable on a 864-row widescreen.
+    const float u = std::clamp(static_cast<float>(H) / 600.0f, 1.0f, 1.7f);
     // The tabs: two rows of five, 109 by 22, each 3 right of the last and
     // the second row under the first.
     for (int i = 0; i < kTabCount; ++i) {
@@ -540,45 +543,47 @@ void Layout(State& s) {
     f.minimap_shown = !(s.tab == kPlayersTab || s.tab == kOptionsTab || s.tab == kMessagesTab ||
                         s.tab == kCinematicsTab);
     f.minimap = SDL_Rect{W - 230, H - 2 - 135, 230, 135};
-    // The panel: 150 high, 2 in from the left and bottom, 2 short of the
-    // mini-map.
-    const int panel_right = f.minimap_shown ? f.minimap.x - 3 : W - 3;
-    f.panel = SDL_Rect{2, H - 3 - 149, panel_right - 2 + 1, 150};
-    // The Units tab's four list buttons over the panel's left end, two rows
-    // of two.
-    const int heroes_y = f.panel.y - 2 - 22;
-    const int units_y = heroes_y - 2 - 22;
-    f.unit_lists[0] = SDL_Rect{1, units_y, 113, 23};                  // Units
-    f.unit_lists[1] = SDL_Rect{115, units_y - 1, 114, 23};            // Buildings
-    f.unit_lists[2] = SDL_Rect{1, heroes_y, 113, 23};                 // Heroes
-    f.unit_lists[3] = SDL_Rect{115, heroes_y - 1, 114, 23};           // Other
-    // Its list down the left, 250 wide, from under the Menu button to the
-    // buttons.
-    const int under_menu = f.menu.y + f.menu.h + 6;
-    f.unit_list = SDL_Rect{0, under_menu, 250, units_y - 2 - under_menu + 1};
-    // The Triggers tab's column.
-    const int list_h = std::max(100, (H - 190 - 66) / 3);
-    f.trig_label = SDL_Rect{0, f.menu.y + f.menu.h + 2, 225, 22};
-    f.trig_list = SDL_Rect{0, f.trig_label.y + 22, 200, list_h};
-    f.trig_up = SDL_Rect{200, f.trig_list.y, 25, list_h / 2};
-    f.trig_down = SDL_Rect{200, f.trig_up.y + f.trig_up.h + 1, 25, list_h / 2};
+    auto S = [u](int v) { return static_cast<int>(std::lround(v * u)); };
+    for (SDL_Rect& r : f.tabs) {
+        r.x = S(r.x); r.y = S(r.y); r.w = S(r.w); r.h = S(r.h);
+    }
+    // Bottom/right controls: scale their size, but anchor to the real frame.
+    f.menu = SDL_Rect{W - S(3) - S(58), S(5), S(58), S(40)};
+    f.help = SDL_Rect{W - S(5) - S(20), H - S(5) - S(20), S(20), S(20)};
+    f.minimap = SDL_Rect{W - S(230), H - S(2) - S(135), S(230), S(135)};
+    const int panel_right = f.minimap_shown ? f.minimap.x - S(3) : W - S(3);
+    f.panel = SDL_Rect{S(2), H - S(3) - S(149), panel_right - S(2) + 1, S(150)};
+    const int heroes_y = f.panel.y - S(2) - S(22);
+    const int units_y = heroes_y - S(2) - S(22);
+    f.unit_lists[0] = SDL_Rect{S(1), units_y, S(113), S(23)};
+    f.unit_lists[1] = SDL_Rect{S(115), units_y - S(1), S(114), S(23)};
+    f.unit_lists[2] = SDL_Rect{S(1), heroes_y, S(113), S(23)};
+    f.unit_lists[3] = SDL_Rect{S(115), heroes_y - S(1), S(114), S(23)};
+    const int under_menu = f.menu.y + f.menu.h + S(6);
+    f.unit_list = SDL_Rect{0, under_menu, S(250), units_y - S(2) - under_menu + 1};
+    const int list_h = std::max(S(100), (H - S(190) - S(66)) / 3);
+    f.trig_label = SDL_Rect{0, f.menu.y + f.menu.h + S(2), S(225), S(22)};
+    f.trig_list = SDL_Rect{0, f.trig_label.y + S(22), S(200), list_h};
+    f.trig_up = SDL_Rect{S(200), f.trig_list.y, S(25), list_h / 2};
+    f.trig_down = SDL_Rect{S(200), f.trig_up.y + f.trig_up.h + 1, S(25), list_h / 2};
     const int buttons_y = f.trig_list.y + list_h + 1;
-    for (int i = 0; i < 3; ++i) f.trig_buttons[i] = SDL_Rect{i * 75, buttons_y, 75, 22};
-    f.ce_label = SDL_Rect{0, buttons_y + 22 + 5, 225, 22};
-    f.ce_list = SDL_Rect{0, f.ce_label.y + 22, 200, list_h};
-    f.ce_up = SDL_Rect{200, f.ce_list.y, 25, list_h / 2};
-    f.ce_down = SDL_Rect{200, f.ce_up.y + f.ce_up.h + 1, 25, list_h / 2};
-    const int delete_y = f.panel.y - 3 - 21;
-    f.ce_buttons[2] = SDL_Rect{1, delete_y, 225, 22};
-    f.ce_buttons[0] = SDL_Rect{1, delete_y - 2 - 21, 112, 22};
-    f.ce_buttons[1] = SDL_Rect{114, delete_y - 2 - 21, 112, 22};
+    for (int i = 0; i < 3; ++i) f.trig_buttons[i] = SDL_Rect{S(i * 75), buttons_y, S(75), S(22)};
+    f.ce_label = SDL_Rect{0, buttons_y + S(22) + S(5), S(225), S(22)};
+    f.ce_list = SDL_Rect{0, f.ce_label.y + S(22), S(200), list_h};
+    f.ce_up = SDL_Rect{S(200), f.ce_list.y, S(25), list_h / 2};
+    f.ce_down = SDL_Rect{S(200), f.ce_up.y + f.ce_up.h + 1, S(25), list_h / 2};
+    const int delete_y = f.panel.y - S(3) - S(21);
+    f.ce_buttons[2] = SDL_Rect{S(1), delete_y, S(225), S(22)};
+    f.ce_buttons[0] = SDL_Rect{S(1), delete_y - S(2) - S(21), S(112), S(22)};
+    f.ce_buttons[1] = SDL_Rect{S(114), delete_y - S(2) - S(21), S(112), S(22)};
+
     // The map view: from under the Menu button to over the panel, the whole
     // width but for the Units tab's list or the Triggers tab's column.
-    int view_left = 1;
+    int view_left = S(1);
     if (s.tab == kUnitsTab) view_left = f.unit_list.x + f.unit_list.w + 1;
     if (s.tab == kTriggersTab) view_left = f.trig_label.x + f.trig_label.w + 1;
-    const int view_top = f.menu.y + f.menu.h + 6;
-    const int view_bottom = f.panel.y - 3 - 1;
+    const int view_top = f.menu.y + f.menu.h + S(6);
+    const int view_bottom = f.panel.y - S(4);
     f.view = SDL_Rect{view_left, view_top, W - view_left, view_bottom - view_top + 1};
 }
 
@@ -625,6 +630,8 @@ bool Open(const std::string& path, int screen_w, int screen_h, std::string* erro
     s.doc = std::move(file);
     s.path = path;
     s.theme = Screens::MakeTheme(Screens::Sin::kEditor, s.w, s.h);
+    s.theme.text = SDL_Color{0, 0, 0, 255};
+    s.theme.text_shadow = SDL_Color{0, 0, 0, 0};
     s.ui.theme = &s.theme;
     s.ui.font = Text::GameFont(kEditorFont);
     s.ui.screen_h = s.h;
@@ -640,6 +647,8 @@ void Resume(int screen_w, int screen_h) {
     s.w = screen_w;
     s.h = screen_h;
     s.theme = Screens::MakeTheme(Screens::Sin::kEditor, s.w, s.h);
+    s.theme.text = SDL_Color{0, 0, 0, 255};
+    s.theme.text_shadow = SDL_Color{0, 0, 0, 0};
     s.ui.theme = &s.theme;
     s.ui.screen_h = s.h;
     s.request = Request{};

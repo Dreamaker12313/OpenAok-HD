@@ -124,6 +124,8 @@ void Put(Writer& out, const C& c) {
         Units(out, c.units); out.Entity(c.charge);
     } else if constexpr (std::is_same_v<T, Core::HealCommand>) {
         out.Entity(c.unit); out.Entity(c.target);
+    } else if constexpr (std::is_same_v<T, Core::DropRelicCommand>) {
+        out.Entity(c.unit);
     } else if constexpr (std::is_same_v<T, Core::RelicCommand>) {
         out.Entity(c.unit); out.Entity(c.target);
     } else if constexpr (std::is_same_v<T, Core::UnloadCommand>) {
@@ -222,6 +224,8 @@ T Take(Reader& in) {
         c.units = Units(in); c.charge = in.Entity();
     } else if constexpr (std::is_same_v<T, Core::HealCommand>) {
         c.unit = in.Entity(); c.target = in.Entity();
+    } else if constexpr (std::is_same_v<T, Core::DropRelicCommand>) {
+        c.unit = in.Entity();
     } else if constexpr (std::is_same_v<T, Core::RelicCommand>) {
         c.unit = in.Entity(); c.target = in.Entity();
     } else if constexpr (std::is_same_v<T, Core::UnloadCommand>) {
@@ -321,6 +325,9 @@ void Write(Writer& out, const Core::GameSetup& setup) {
     }
     out.U8(setup.regicide ? 1 : 0);
     out.U8(setup.death_match ? 1 : 0);
+    out.U8(setup.wonder_race ? 1 : 0);
+    out.U8(setup.defend_wonder ? 1 : 0);
+    out.U8(setup.king_of_the_hill ? 1 : 0);
     out.I32(setup.difficulty);
     out.U8(setup.lock_teams ? 1 : 0);
     out.U8(setup.all_techs ? 1 : 0);
@@ -357,6 +364,9 @@ bool Read(Reader& in, Core::GameSetup& setup) {
     }
     setup.regicide = in.U8() != 0;
     setup.death_match = in.U8() != 0;
+    setup.wonder_race = in.U8() != 0;
+    setup.defend_wonder = in.U8() != 0;
+    setup.king_of_the_hill = in.U8() != 0;
     setup.difficulty = in.I32();
     setup.lock_teams = in.U8() != 0;
     setup.all_techs = in.U8() != 0;

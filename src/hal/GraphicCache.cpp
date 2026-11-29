@@ -1,4 +1,11 @@
 #include "GraphicCache.h"
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include "stb/stb_image.h"
+#include "nlohmann/json.hpp"
+#include <array>
+#include <cmath>
 
 #include <algorithm>
 #include <cstdio>
@@ -507,6 +514,198 @@ bool GraphicCache::OpenInterface(const std::string& drs_path) {
     return interface_ready;
 }
 
+namespace {
+bool ModEnabled(const std::filesystem::path& mod) {
+    std::ifstream cfg(mod / "mod.json");
+    if (!cfg) return true;
+    std::string text((std::istreambuf_iterator<char>(cfg)), std::istreambuf_iterator<char>());
+    const size_t p = text.find("\"enabled\"");
+    if (p == std::string::npos) return true;
+    const size_t colon = text.find(':', p);
+    const size_t value = text.find_first_not_of(" \t\r\n", colon == std::string::npos ? p : colon + 1);
+    return value == std::string::npos || text.compare(value, 5, "false") != 0;
+}
+
+void ApplyLooseDir(DrsArchive& archive, const std::filesystem::path& dir) {
+    if (!std::filesystem::is_directory(dir)) return;
+    for (const auto& item : std::filesystem::directory_iterator(dir)) {
+        if (!item.is_regular_file()) continue;
+        const std::string filename = item.path().filename().string();
+        const size_t dot = filename.find('.');
+        if (dot == std::string::npos) continue;
+        const std::string stem = filename.substr(0, dot);
+        if (stem.empty() || !std::all_of(stem.begin(), stem.end(), ::isdigit)) continue;
+        std::ifstream in(item.path(), std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (bytes.empty()) continue;
+        const uint32_t id = static_cast<uint32_t>(std::stoul(stem));
+        const uint32_t offset = static_cast<uint32_t>(archive.data.size());
+        archive.data.insert(archive.data.end(), bytes.begin(), bytes.end());
+        archive.entries[id] = DrsEntry{offset, static_cast<uint32_t>(bytes.size())};
+    }
+}
+} // namespace
+
+namespace {
+void Put16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v));
+    out.push_back(static_cast<uint8_t>(v >> 8));
+}
+void Put32(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+void PutI32(std::vector<uint8_t>& out, int32_t v) { Put32(out, static_cast<uint32_t>(v)); }
+
+std::vector<uint8_t> EncodeTerrainSlp(const std::vector<std::vector<std::vector<uint8_t>>>& frames) {
+    constexpr int kTileW = 97, kTileH = 49;
+    std::vector<std::pair<int, int>> rows;
+    rows.reserve(kTileH);
+    for (int y = 0; y < kTileH; ++y) {
+        const int width = y < kTileH / 2 ? 1 + 4 * y : 2 * kTileH - 1 - 4 * (y - kTileH / 2);
+        rows.emplace_back((kTileW - width) / 2, width);
+    }
+    std::vector<uint8_t> out;
+    out.insert(out.end(), {'2', '.', '0', 'N'});
+    Put16(out, static_cast<uint16_t>(frames.size()));
+    Put16(out, 0);
+    const char comment[] = "ArtDesk 1.00 SLP Writer";
+    out.insert(out.end(), comment, comment + sizeof(comment)); // includes the NUL
+    while (out.size() < 32) out.push_back(0);
+    const uint32_t body_at = 32 + 32 * static_cast<uint32_t>(frames.size());
+    std::vector<uint8_t> headers;
+    std::vector<uint8_t> bodies;
+    for (const auto& frame : frames) {
+        const uint32_t base = body_at + static_cast<uint32_t>(bodies.size());
+        std::vector<uint8_t> outline;
+        for (const auto& [left, width] : rows) {
+            Put16(outline, static_cast<uint16_t>(left));
+            Put16(outline, static_cast<uint16_t>(kTileW - left - width));
+        }
+        const uint32_t cmd_at = base + static_cast<uint32_t>(outline.size());
+        std::vector<uint8_t> cmds;
+        std::vector<uint32_t> offsets;
+        for (const auto& indices : frame) {
+            offsets.push_back(cmd_at + 4 * kTileH + static_cast<uint32_t>(cmds.size()));
+            for (size_t i = 0; i < indices.size(); i += 63) {
+                const size_t n = std::min<size_t>(63, indices.size() - i);
+                cmds.push_back(static_cast<uint8_t>(n << 2));
+                cmds.insert(cmds.end(), indices.begin() + i, indices.begin() + i + n);
+            }
+            cmds.push_back(0x0F);
+        }
+        Put32(headers, cmd_at);
+        Put32(headers, base);
+        Put32(headers, 0);
+        Put32(headers, 0x10);
+        PutI32(headers, kTileW);
+        PutI32(headers, kTileH);
+        PutI32(headers, kTileW / 2);
+        PutI32(headers, 0);
+        bodies.insert(bodies.end(), outline.begin(), outline.end());
+        for (uint32_t o : offsets) Put32(bodies, o);
+        bodies.insert(bodies.end(), cmds.begin(), cmds.end());
+    }
+    out.insert(out.end(), headers.begin(), headers.end());
+    out.insert(out.end(), bodies.begin(), bodies.end());
+    return out;
+}
+
+std::vector<std::vector<std::vector<uint8_t>>> CutTerrain(const uint8_t* rgb, int w, int h,
+                                                          const std::vector<std::array<int, 3>>& pal) {
+    constexpr int kSide = 388, kPeriod = 8, kTileW = 97, kTileH = 49;
+    std::vector<uint8_t> tex(kSide * kSide * 3);
+    for (int y = 0; y < kSide; ++y) {
+        const int sy = std::min(h - 1, y * h / kSide);
+        for (int x = 0; x < kSide; ++x) {
+            const int sx = std::min(w - 1, x * w / kSide);
+            const uint8_t* p = rgb + (sy * w + sx) * 3;
+            std::copy(p, p + 3, &tex[(y * kSide + x) * 3]);
+        }
+    }
+    std::vector<std::pair<int, int>> rows;
+    for (int y = 0; y < kTileH; ++y) {
+        const int width = y < kTileH / 2 ? 1 + 4 * y : 2 * kTileH - 1 - 4 * (y - kTileH / 2);
+        rows.emplace_back((kTileW - width) / 2, width);
+    }
+    std::vector<std::vector<std::vector<uint8_t>>> frames;
+    frames.reserve(kPeriod * kPeriod);
+    for (int column = 0; column < kPeriod; ++column) {
+        for (int row = 0; row < kPeriod; ++row) {
+            const int tile_y = (kPeriod - row) % kPeriod;
+            std::vector<std::vector<uint8_t>> frame;
+            frame.reserve(kTileH);
+            for (int y = 0; y < kTileH; ++y) {
+                const auto [left, width] = rows[y];
+                std::vector<uint8_t> line;
+                line.reserve(width);
+                for (int i = 0; i < width; ++i) {
+                    const double px = left + i + 0.5 - kTileW / 2.0;
+                    const double py = y + 0.5;
+                    const double u = column + (px / 48.5 + py / 24.5) / 2.0;
+                    const double v = tile_y + (py / 24.5 - px / 48.5) / 2.0;
+                    int tx = static_cast<int>(std::floor(u / kPeriod * kSide)) % kSide;
+                    int ty = static_cast<int>(std::floor(v / kPeriod * kSide)) % kSide;
+                    if (tx < 0) tx += kSide;
+                    if (ty < 0) ty += kSide;
+                    const uint8_t* p = &tex[(ty * kSide + tx) * 3];
+                    int best = 0;
+                    long best_d = 1L << 30;
+                    for (int c = 0; c < 256; ++c) {
+                        const long dr = p[0] - pal[c][0], dg = p[1] - pal[c][1], db = p[2] - pal[c][2];
+                        const long d = dr * dr + dg * dg + db * db;
+                        if (d < best_d) { best_d = d; best = c; }
+                    }
+                    line.push_back(static_cast<uint8_t>(best));
+                }
+                frame.push_back(std::move(line));
+            }
+            frames.push_back(std::move(frame));
+        }
+    }
+    return frames;
+}
+} // namespace
+
+void GraphicCache::ApplyTerrainTextures(const std::string& map_file) {
+    if (!terrain_ready) return;
+    std::ifstream map_in(map_file);
+    if (!map_in) return;
+    nlohmann::json map;
+    if (!(map_in >> map)) return;
+    std::ifstream pal_in("../assets/original/interfac_extracted/50500.bina", std::ios::binary);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(pal_in)), std::istreambuf_iterator<char>());
+    if (bytes.size() < 768) return;
+    std::vector<std::array<int, 3>> pal(256);
+    for (int i = 0; i < 256; ++i)
+        pal[i] = {bytes[i * 3], bytes[i * 3 + 1], bytes[i * 3 + 2]};
+    for (const auto& item : map.value("terrains", nlohmann::json::array())) {
+        const int id = item.value("slp", -1);
+        const std::string file = item.value("texture", "");
+        if (id < 0 || file.empty()) continue;
+        int w = 0, h = 0, channels = 0;
+        const std::string path = (!file.empty() && file[0] == '/') ? file : "../" + file;
+        stbi_uc* pixels = stbi_load(path.c_str(), &w, &h, &channels, 3);
+        if (pixels == nullptr || w <= 0 || h <= 0) { if (pixels) stbi_image_free(pixels); continue; }
+        auto frames = CutTerrain(pixels, w, h, pal);
+        stbi_image_free(pixels);
+        const auto slp = EncodeTerrainSlp(frames);
+        const uint32_t offset = static_cast<uint32_t>(terrain_drs.data.size());
+        terrain_drs.data.insert(terrain_drs.data.end(), slp.begin(), slp.end());
+        terrain_drs.entries[static_cast<uint32_t>(id)] = DrsEntry{offset, static_cast<uint32_t>(slp.size())};
+    }
+}
+
+void GraphicCache::ApplyLooseMods(const std::string& mods_dir) {
+    if (!std::filesystem::is_directory(mods_dir)) return;
+    for (const auto& mod : std::filesystem::directory_iterator(mods_dir)) {
+        if (!mod.is_directory() || !ModEnabled(mod.path())) continue;
+        const auto common = mod.path() / "resources" / "_common" / "drs";
+        ApplyLooseDir(drs, common / "graphics");
+        ApplyLooseDir(interface_drs, common / "interface");
+        ApplyLooseDir(terrain_drs, common / "terrain");
+    }
+}
+
 const std::vector<PaletteColor>& GraphicCache::InterfacePalette(uint32_t palette_id) {
     if (palette_id == kGamePalette) return palette;
     auto it = interface_palettes.find(palette_id);
@@ -560,8 +759,37 @@ const std::vector<PaletteColor>& GraphicCache::InterfacePalette(uint32_t palette
 const GraphicAtlas* GraphicCache::GetInterfaceAtlas(uint32_t slp_id, uint32_t palette_id) {
     if (!interface_ready) return nullptr;
     const uint64_t key = (static_cast<uint64_t>(palette_id) << 32) | slp_id;
+    // The HD expansion's unit icon sheet is a loose SLP with 249 frames; the
+    // archive's 50730 has only the classic 134 and leaves DLC portraits blank.
+    static std::unordered_map<uint32_t, HAL::DrsArchive> loose;
+    if (slp_id == 50730) {
+        auto it = loose.find(slp_id);
+        if (it == loose.end()) {
+            HAL::DrsArchive archive;
+            const std::string path = "../assets/original/Interface/50730.slp";
+            std::ifstream in(path, std::ios::binary);
+            if (in) {
+                archive.data.assign(std::istreambuf_iterator<char>(in),
+                                    std::istreambuf_iterator<char>());
+                if (!archive.data.empty()) {
+                    archive.entries[slp_id] = HAL::DrsEntry{0, static_cast<uint32_t>(archive.data.size())};
+                }
+            }
+            it = loose.emplace(slp_id, std::move(archive)).first;
+        }
+        if (!it->second.data.empty()) {
+            return AtlasFrom(it->second, interface_atlases, key, slp_id,
+                             InterfacePalette(palette_id), true);
+        }
+    }
     return AtlasFrom(interface_drs, interface_atlases, key, slp_id,
                      InterfacePalette(palette_id), true);
+}
+
+const GraphicAtlas* GraphicCache::GetHdIconAtlas(uint32_t slp_id) {
+    if (!ready) return nullptr;
+    static std::unordered_map<uint32_t, GraphicAtlas> hd_icon_atlases;
+    return AtlasFrom(drs, hd_icon_atlases, slp_id, slp_id, InterfacePalette(kGamePalette), true);
 }
 
 SDL_Texture* GraphicCache::GetInterfacePlayerLayer(uint32_t slp_id, int player) {

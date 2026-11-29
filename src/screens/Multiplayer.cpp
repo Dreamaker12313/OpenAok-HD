@@ -316,6 +316,18 @@ bool MenuEvent(const SDL_Event& e, const Pointer& p, Request& request) {
     (void)p;
     (void)request;
     Menu& m = M();
+    if (e.type == SDL_MOUSEMOTION && m.open && !m.asking && !m.notice.open) {
+        static int last_hover = -1;
+        int over = -1;
+        if (m.show.visible && Hit(m.show.rect, e.motion.x, e.motion.y)) over = 0;
+        else if (m.join.visible && Hit(m.join.rect, e.motion.x, e.motion.y)) over = 1;
+        else if (m.create.visible && Hit(m.create.rect, e.motion.x, e.motion.y)) over = 2;
+        else if (m.restore.visible && Hit(m.restore.rect, e.motion.x, e.motion.y)) over = 3;
+        if (over >= 0 && over != last_hover) {
+            HAL::Audio::Play(Audio::InterfaceSound::kRollover, 0.55f, 0.0f);
+        }
+        last_hover = over;
+    }
     if (!m.open) return false;
     const bool down = e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT;
     const bool up = e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT;

@@ -1,8 +1,13 @@
 #include "audio/Notices.h"
 
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <system_error>
 
 #include "audio/InterfaceSounds.h"
@@ -32,6 +37,7 @@ uint64_t g_heard_display = 0;
 // Where a scenario's narration and sounds lie: Sound/scenario, beside the
 // taunts' folder.
 std::string g_scenario_sounds;
+std::string g_campaign_sounds;
 
 bool IsWonder(int unit_id) {
     return unit_id >= 0 && unit_id == Core::ConfigManager::Get().GetUnitIdByName("WNDR");
@@ -48,16 +54,51 @@ int CivOf(const entt::registry& registry, Core::PlayerId player) {
 void PlayScenarioSound(const std::string& name) {
     if (name.empty() || g_scenario_sounds.empty()) return;
     std::string file = name;
+    std::replace(file.begin(), file.end(), '\\', '/');
+    const size_t slash = file.find_last_of('/');
+    if (slash != std::string::npos) file = file.substr(slash + 1);
+    const size_t dot = file.find_last_of('.');
+    if (dot != std::string::npos) file.erase(dot);
     std::transform(file.begin(), file.end(), file.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    HAL::Audio::PlayNarration(g_scenario_sounds + file + ".mp3");
+    std::string path = g_scenario_sounds + file + "_cn.mp3";
+    std::error_code ec;
+    bool exists = !Core::Profile::Current().english_voices &&
+                  std::filesystem::exists(path, ec);
+    if (!exists && !Core::Profile::Current().english_voices && !g_campaign_sounds.empty()) {
+        const std::string campaign = g_campaign_sounds + file + "_cn.mp3";
+        if (std::filesystem::exists(campaign, ec)) {
+            path = campaign;
+            exists = true;
+        }
+    }
+    if (!exists) {
+        path = g_scenario_sounds + file + ".mp3";
+        exists = std::filesystem::exists(path, ec);
+    }
+    if (!exists && !g_campaign_sounds.empty()) {
+        const std::string campaign = g_campaign_sounds + file + ".mp3";
+        if (std::filesystem::exists(campaign, ec)) {
+            path = campaign;
+            exists = true;
+        }
+    }
+    const bool played = HAL::Audio::PlayNarration(path);
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "OpenAokHD", "SCENARIO SOUND name=%s path=%s exists=%d played=%d",
+                        file.c_str(), path.c_str(), exists ? 1 : 0, played ? 1 : 0);
+    std::ofstream log("/dev/null", std::ios::app);
+    if (log) log << "SCENARIO SOUND " << file << " path=" << path << " exists=" << exists
+                 << " played=" << played << "\n";
+#endif
 }
 
 } // namespace
 
 void SetTauntFolder(const std::string& folder) {
-    g_scenario_sounds =
-        (std::filesystem::path(folder).parent_path() / "Sound" / "scenario").string() + "/";
+    const std::filesystem::path original = std::filesystem::path(folder).parent_path();
+    g_scenario_sounds = (original / "Sound" / "scenario").string() + "/";
+    g_campaign_sounds = (original / "Campaign" / "Sound" / "scenario").string() + "/";
     for (auto& path : g_taunts) path.clear();
     std::error_code error;
     for (const auto& entry : std::filesystem::directory_iterator(folder, error)) {
@@ -68,6 +109,18 @@ void SetTauntFolder(const std::string& folder) {
         }
         const int number = (name[0] - '0') * 10 + (name[1] - '0');
         if (number >= 1 && number <= ECS::Chat::kTaunts) g_taunts[number] = entry.path().string();
+    }
+    if (!Core::Profile::Current().english_voices) {
+        const std::string cn = folder + "_cn";
+        for (const auto& entry : std::filesystem::directory_iterator(cn, error)) {
+            const std::string name = entry.path().filename().string();
+            if (name.size() < 3 || name[0] < '0' || name[0] > '9' ||
+                name[1] < '0' || name[1] > '9' || name[2] != ' ') {
+                continue;
+            }
+            const int number = (name[0] - '0') * 10 + (name[1] - '0');
+            if (number >= 1 && number <= ECS::Chat::kTaunts) g_taunts[number] = entry.path().string();
+        }
     }
 }
 
@@ -206,6 +259,13 @@ void HearMessages(const entt::registry& registry, Core::PlayerId listener) {
         for (const ECS::Triggers::Shown& line : display->lines) {
             if (line.tick <= g_heard_display) continue;
             if (line.player != 0 && line.player != listener) continue;
+#ifdef __ANDROID__
+            {
+                std::ofstream log("/dev/null", std::ios::app);
+                if (log) log << "SHOW tick=" << line.tick << " kind=" << static_cast<int>(line.kind)
+                             << " sound=" << line.sound << " sound_id=" << line.sound_id << "\n";
+            }
+#endif
             switch (line.kind) {
             case ECS::Triggers::Show::Sound:
                 // Its file of Sound/scenario, or else the dat's sound it

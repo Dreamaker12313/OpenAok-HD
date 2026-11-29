@@ -27,6 +27,8 @@ void Close();
 // which must outlive the device.
 bool OpenArchive(const std::string& path);
 void UseArchive(const DrsArchive& archive);
+// Overlay loose sounds.drs WAVs from enabled runtime mods.
+void OverlayLooseMods(const std::string& mods_dir);
 
 // Starts a file. `volume` 0..1, `pan` -1 (left) .. 1 (right). False if the
 // file is absent, or every voice is busy with something louder.
@@ -40,6 +42,11 @@ bool Playing(int file_id);
 // on first use by minimp3 (third_party/minimp3) and kept. Centred, at
 // `volume` 0..1. False if it cannot be read or decoded, or no voice is free.
 bool PlayMp3(const std::string& path, float volume);
+
+// A looping WAV ambience (waves, wind, insects) under the master volume.
+// One at a time; calling it again with the same path does nothing.
+bool PlayAmbient(const std::string& path, float volume);
+void StopAmbient();
 
 // Overall loudness, 0..1.
 void SetVolume(float volume);

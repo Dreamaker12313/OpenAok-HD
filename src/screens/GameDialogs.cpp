@@ -12,6 +12,7 @@
 #include "core/GameSetup.h"
 #include "core/Profile.h"
 #include "core/Strings.h"
+#include "core/ConfigManager.h"
 #include "core/Types.h"
 #include "ecs/Chat.h"
 #include "ecs/Cheats.h"
@@ -23,6 +24,9 @@
 #include "ecs/Vision.h"
 #include "hal/Audio.h"
 #include "hal/GraphicCache.h"
+#include "hal/TextInput.h"
+#include "hal/stb/stb_image.h"
+#include "hal/Touch.h"
 #include "hal/Window.h"
 #include "rendering/Messages.h"
 #include "rendering/UIRenderer.h"
@@ -77,11 +81,16 @@ struct Shared {
     // three checks, applied only on OK.
     int option_size = 1;
     Slider music, sound, scroll;
-    CheckBox taunts, one_click, two_button, no_selection_limit, production_queue;
+    CheckBox taunts, one_click, two_button, no_selection_limit, production_queue, vsync, groups;
+    CheckBox side_buttons;
+    CheckBox simulated_mouse;
+    int fps_index = 2;   // 60, 90, 120
+    int hud_index = 1;   // 100%, 150%, 200%
     Slider top_bar, panel, text;   // the interface's sizes
     // The Save Game dialog: the games already saved, and the name typed.
     ListBox saves;
     TextField save_name;
+    bool save_name_ready = false;
     std::string chosen_name;
 };
 
@@ -150,12 +159,14 @@ constexpr MenuButton kMenuButtons[] = {
     {9274, Outcome::None, Dialog::Options, -1},        // Options
     {9280, Outcome::Resign, Dialog::None, 9280},       // Resign
     {9275, Outcome::None, Dialog::None, -1},           // Cancel
+    {0,    Outcome::None, Dialog::Cheats, -1},         // Cheats
 };
 constexpr int kMenuButtonW = 240;
 constexpr int kMenuButtonH = 30;
-constexpr int kMenuButtonPitch = 35;
+constexpr int kMenuButtonPitch = 33;
 
-SDL_Rect MenuButtonRect(const Theme& theme, int i) {
+SDL_Rect MenuButtonRect(const Theme& theme, int i, int w, int h) {
+    (void)w; (void)h;
     const SDL_Point size = ParchmentOf(theme, Sin::kGameMenu);
     const int top = theme.origin.y + (size.y - static_cast<int>(std::size(kMenuButtons)) *
                                                   kMenuButtonPitch) / 2;
@@ -167,8 +178,9 @@ Theme& MenuTheme(int w, int h) {
     static Theme theme;
     static int cached_w = 0, cached_h = 0;
     if (cached_w != w || cached_h != h) {
-        theme = MakeTheme(Sin::kGameMenu, w, h, true);
-        Place(theme, Sin::kGameMenu, w, h);
+        (void)w; (void)h;
+        theme = MakeTheme(Sin::kGameMenu, 800, 600, true);
+        Place(theme, Sin::kGameMenu, 800, 600);
         cached_w = w;
         cached_h = h;
     }
@@ -187,30 +199,141 @@ Theme& GameDialogTheme(uint32_t sin, int w, int h) {
 }
 
 // The yes-or-no box: over the game menu's parchment.
+constexpr SDL_Rect kConfirmPanel{150, 180, 500, 240};
+
 SDL_Rect ConfirmButton(const Theme& theme, bool yes) {
-    const SDL_Point size = ParchmentOf(theme, Sin::kGameMenu);
-    const int y = theme.origin.y + size.y - 70;
-    const int x = yes ? theme.origin.x + 30 : theme.origin.x + size.x - 30 - 110;
-    return SDL_Rect{x, y, 110, 30};
+    (void)theme;
+    return SDL_Rect{(yes ? kConfirmPanel.x + 125 : kConfirmPanel.x + 265),
+                    kConfirmPanel.y + 186, 110, 32};
 }
 
+// The pause menu's official HD art: the main-menu plaque and background.
+struct PauseArt { SDL_Texture* up = nullptr; SDL_Texture* hover = nullptr; SDL_Texture* down = nullptr; SDL_Texture* parchment = nullptr; };
+PauseArt& PauseArtOf(SDL_Renderer* r) {
+    static PauseArt art;
+    if (art.up == nullptr) {
+        auto load = [&](const char* path) -> SDL_Texture* {
+            int w = 0, h = 0, channels = 0;
+            stbi_uc* pixels = stbi_load(path, &w, &h, &channels, 4);
+            if (pixels == nullptr) return nullptr;
+            SDL_Surface* surface = SDL_CreateRGBSurfaceFrom(pixels, w, h, 32, w * 4,
+                                                            0x000000FF, 0x0000FF00, 0x00FF0000, 0xFF000000);
+            SDL_Texture* texture = nullptr;
+            if (surface != nullptr) { texture = SDL_CreateTextureFromSurface(r, surface); SDL_FreeSurface(surface); }
+            stbi_image_free(pixels);
+            return texture;
+        };
+        art.up = load("../assets/extracted_data/ui/pause_up.png");
+        art.hover = load("../assets/extracted_data/ui/pause_hover.png");
+        art.down = load("../assets/extracted_data/ui/pause_down.png");
+        art.parchment = load("../assets/extracted_data/ui/pause_parchment.png");
+    }
+    return art;
+}
+void DrawPauseArt(SDL_Renderer* r, int w, int h, const SDL_Rect& panel) {
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    const SDL_Rect dim{0, 0, w, h};
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 130);
+    SDL_RenderFillRect(r, &dim);
+    const PauseArt& art = PauseArtOf(r);
+    if (art.parchment != nullptr) SDL_RenderCopy(r, art.parchment, nullptr, &panel);
+}
 void DrawMenu(SDL_Renderer* r, int w, int h) {
     const Theme& theme = MenuTheme(w, h);
-    DrawBackground(r, theme);
+    const SDL_Rect first = MenuButtonRect(theme, 0, w, h);
+    const SDL_Rect last = MenuButtonRect(theme, static_cast<int>(std::size(kMenuButtons)) - 1, w, h);
+    const SDL_Rect panel{first.x - 22, first.y - 18, first.w + 44,
+                         last.y + last.h - first.y + 36};
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    const SDL_Rect shadow{panel.x + 5, panel.y + 6, panel.w, panel.h};
+    SDL_SetRenderDrawColor(r, 0, 0, 0, 150);
+    SDL_RenderFillRect(r, &shadow);
+    const PauseArt& art = PauseArtOf(r);
+    if (art.parchment != nullptr) {
+        SDL_RenderCopy(r, art.parchment, nullptr, &panel);
+    } else {
+        DrawShaded(r, theme, panel);
+        DrawSunken2(r, theme, panel);
+    }
     for (int i = 0; i < static_cast<int>(std::size(kMenuButtons)); ++i) {
-        Button b{MenuButtonRect(theme, i), Get(kMenuButtons[i].label), Text::kBlackletter14};
+        const SDL_Rect rect = MenuButtonRect(theme, i, w, h);
+        Button b{rect, i == static_cast<int>(std::size(kMenuButtons)) - 1
+                          ? "作弊菜单" : Get(kMenuButtons[i].label),
+                 Text::kBlackletter14};
         DrawButton(r, theme, b, StateOf(b, S().mx, S().my, S().held));
     }
+}
+// The cheats menu: the codes of ecs/Cheats as buttons, on the same dark
+// panel as the pause menu.
+struct CheatEntry { const char* label; int code; };
+constexpr CheatEntry kCheats[] = {
+    {"食物 +10000", ECS::Cheats::kFood},     {"木材 +10000", ECS::Cheats::kWood},
+    {"黄金 +10000", ECS::Cheats::kGold},     {"石头 +10000", ECS::Cheats::kStone},
+    {"显示全图", ECS::Cheats::kMarco},      {"取消迷雾", ECS::Cheats::kPolo},
+    {"快速建造", ECS::Cheats::kAegis},      {"快速生产", ECS::Cheats::kFastProduction},
+    {"召唤跑车", ECS::Cheats::kCobra},  {"自然控制", ECS::Cheats::kNaturalWonders},
+    {"立即胜利", ECS::Cheats::kWinner},     {"杀死敌人", ECS::Cheats::kBlackDeath},
+};
+constexpr int kCheatButtonW = 250, kCheatButtonH = 42, kCheatGap = 18;
+constexpr int kCheatPanelW = 600, kCheatPanelH = 430;
+
+SDL_Rect CheatButtonRect(int i, int w, int h) {
+    const int cols = 2;
+    const int left = (w - kCheatPanelW) / 2 + 35 + (i % cols) * (kCheatButtonW + kCheatGap);
+    const int top = (h - kCheatPanelH) / 2 + 52 + (i / cols) * (kCheatButtonH + 10);
+    return SDL_Rect{left, top, kCheatButtonW, kCheatButtonH};
+}
+
+void DrawCheats(SDL_Renderer* r, int w, int h) {
+    const SDL_Rect panel{(w - kCheatPanelW) / 2, (h - kCheatPanelH) / 2, kCheatPanelW, kCheatPanelH};
+    DrawPauseArt(r, w, h, panel);
+    const PauseArt& art = PauseArtOf(r);
+    const int px = panel.x, py = panel.y;
+    DrawText(r, Text::kBlackletter14, px + kCheatPanelW / 2, py + 16, "作弊菜单",
+             SDL_Color{236, 214, 166, 255}, SDL_Color{0, 0, 0, 230}, Align::Centre);
+    for (int i = 0; i < static_cast<int>(std::size(kCheats)); ++i) {
+        const SDL_Rect rect = CheatButtonRect(i, w, h);
+        const bool hover = Hit(rect, S().mx, S().my);
+        if (art.up != nullptr) {
+            SDL_Texture* face = art.up;
+            if (hover && S().held && art.down != nullptr) face = art.down;
+            else if (hover && art.hover != nullptr) face = art.hover;
+            SDL_RenderCopy(r, face, nullptr, &rect);
+            SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(r, 67, 59, 34, 175);
+            SDL_RenderFillRect(r, &rect);
+        }
+        DrawText(r, Text::kBlackletter14, rect.x + rect.w / 2,
+                 rect.y + (rect.h - Text::Height(Text::kBlackletter14)) / 2, kCheats[i].label,
+                 SDL_Color{226, 205, 160, 255}, SDL_Color{0, 0, 0, 220}, Align::Centre);
+    }
+    const SDL_Rect back{px + kCheatPanelW - 114, py + kCheatPanelH - 46, 92, 30};
+    SDL_SetRenderDrawColor(r, 38, 32, 22, 220);
+    SDL_RenderFillRect(r, &back);
+    SDL_SetRenderDrawColor(r, 180, 145, 80, 200);
+    SDL_RenderDrawRect(r, &back);
+    DrawText(r, Text::kBlackletter14, back.x + back.w / 2,
+             back.y + (back.h - Text::Height(Text::kBlackletter14)) / 2, "返回",
+             SDL_Color{226, 205, 160, 255}, SDL_Color{0, 0, 0, 220}, Align::Centre);
 }
 
 void DrawConfirm(SDL_Renderer* r, int w, int h) {
     const Theme& theme = MenuTheme(w, h);
-    DrawBackground(r, theme);
-    const SDL_Point size = ParchmentOf(theme, Sin::kGameMenu);
+    (void)w; (void)h;
+    // The dialog page's own shade is already drawn by Draw(); adding another
+    // here doubled the darkness in the 4:3 area.
+    const PauseArt& art = PauseArtOf(r);
+    if (art.parchment != nullptr) {
+        SDL_RenderCopy(r, art.parchment, nullptr, &kConfirmPanel);
+    } else {
+        DrawShaded(r, theme, kConfirmPanel);
+        DrawSunken2(r, theme, kConfirmPanel);
+    }
     std::string question = Get(S().question);
     if (S().question == 9283) question = Get(9283) + "?";
-    DrawWrapped(r, Text::kGeorgia10B, theme.origin.x + 30, theme.origin.y + 80, size.x - 60,
-                question, SDL_Color{0, 0, 0, 255}, SDL_Color{0, 0, 0, 255}, false);
+    DrawWrapped(r, Text::kGeorgia10B, kConfirmPanel.x + 28, kConfirmPanel.y + 44,
+                kConfirmPanel.w - 56, question, SDL_Color{0, 0, 0, 255},
+                SDL_Color{0, 0, 0, 255}, false);
     for (bool yes : {true, false}) {
         Button b{ConfirmButton(theme, yes), Get(yes ? 4003 : 4004), Text::kBlackletter14};
         DrawButton(r, theme, b, StateOf(b, S().mx, S().my, S().held));
@@ -244,15 +367,20 @@ struct SaveLayout {
 constexpr int kGameDialogParchmentW = 675;
 constexpr int kGameDialogParchmentH = 444;
 
-SaveLayout SaveRects(const Theme& theme) {
-    const int x = theme.origin.x + 45;
-    const int w = kGameDialogParchmentW - 90;
-    const int bottom = theme.origin.y + kGameDialogParchmentH - 62;
-    const int centre = theme.origin.x + kGameDialogParchmentW / 2;
-    return SaveLayout{SDL_Rect{x, theme.origin.y + 82, w, 220},
-                      SDL_Rect{x, theme.origin.y + 318, w, 26},
-                      SDL_Rect{centre - 150, bottom, 140, 30},
-                      SDL_Rect{centre + 10, bottom, 140, 30}};
+SDL_Rect SavePanel(int w, int h) {
+    constexpr int pw = 620, ph = 400;
+    return SDL_Rect{(w - pw) / 2, (h - ph) / 2, pw, ph};
+}
+
+SaveLayout SaveRects(int w, int h) {
+    const SDL_Rect p = SavePanel(w, h);
+    const int x = p.x + 25;
+    const int bw = p.w - 50;
+    const int centre = p.x + p.w / 2;
+    return SaveLayout{SDL_Rect{x, p.y + 60, bw, 250},
+                      SDL_Rect{x, p.y + 322, bw, 26},
+                      SDL_Rect{centre - 150, p.y + 360, 140, 30},
+                      SDL_Rect{centre + 10, p.y + 360, 140, 30}};
 }
 
 // ---- Options ---------------------------------------------------------------
@@ -266,50 +394,65 @@ struct OptionsLayout {
     int label_right;
 };
 
-OptionsLayout OptionsRects(const Theme& theme) {
-    const int ox = theme.origin.x, oy = theme.origin.y;
+SDL_Rect OptionsPanel(int w, int h) {
+    constexpr int pw = 620, ph = 470;
+    return SDL_Rect{(w - pw) / 2, (h - ph) / 2, pw, ph};
+}
+
+OptionsLayout OptionsRects(int w, int h) {
+    const SDL_Rect p = OptionsPanel(w, h);
+    const int ox = p.x, oy = p.y;
     OptionsLayout l{};
-    for (int i = 0; i < 3; ++i) l.sizes[i] = SDL_Rect{ox + 250 + i * 130, oy + 82, 120, 28};
-    const int bottom = oy + kGameDialogParchmentH - 62;
-    const int centre = ox + kGameDialogParchmentW / 2;
-    l.ok = SDL_Rect{centre - 150, bottom, 140, 30};
-    l.cancel = SDL_Rect{centre + 10, bottom, 140, 30};
-    l.label_right = ox + 230;
+    for (int i = 0; i < 3; ++i) l.sizes[i] = SDL_Rect{ox + 165 + i * 150, oy + 44, 140, 26};
+    l.ok = SDL_Rect{ox + p.w / 2 - 150, oy + p.h - 38, 140, 30};
+    l.cancel = SDL_Rect{ox + p.w / 2 + 10, oy + p.h - 38, 140, 30};
+    l.label_right = ox + 155;
     return l;
 }
 
 void OpenOptions(int w, int h) {
     Shared& s = S();
-    const Theme& theme = GameDialogTheme(Sin::kGameDialog, w, h);
-    const int ox = theme.origin.x, oy = theme.origin.y;
+    const SDL_Rect p = OptionsPanel(w, h);
+    const int ox = p.x, oy = p.y;
     const auto& profile = Core::Profile::Current();
-    s.option_size = profile.screen_width <= 800 ? 0 : profile.screen_width <= 1024 ? 1 : 2;
-    s.music = Slider{SDL_Rect{ox + 250, oy + 135, 260, 22}, profile.music_volume, 10};
-    s.sound = Slider{SDL_Rect{ox + 250, oy + 180, 260, 22}, profile.sound_volume, 10};
-    s.scroll = Slider{SDL_Rect{ox + 250, oy + 225, 260, 22}, profile.scroll_speed, 10};
-    s.taunts = CheckBox{SDL_Rect{ox + 250, oy + 263, 30, 27}, profile.audio_taunts};
-    s.one_click = CheckBox{SDL_Rect{ox + 250, oy + 291, 30, 27}, profile.one_click_garrison};
-    s.two_button = CheckBox{SDL_Rect{ox + 250, oy + 319, 30, 27}, profile.two_button_mouse};
-    s.no_selection_limit = CheckBox{SDL_Rect{ox + 250, oy + 347, 30, 27}, profile.no_selection_limit};
-    // The interface's sizes, in a column of their own on the right.
-    s.top_bar = SizeSlider(SDL_Rect{ox + 530, oy + 155, 120, 22}, profile.top_bar_size);
-    s.panel = SizeSlider(SDL_Rect{ox + 530, oy + 225, 120, 22}, profile.panel_size);
-    s.text = SizeSlider(SDL_Rect{ox + 530, oy + 295, 120, 22}, profile.text_size);
-    s.production_queue = CheckBox{SDL_Rect{ox + 505, oy + 340, 30, 27}, profile.production_queue};
+    s.option_size = profile.widescreen ? (profile.widescreen_overlay ? 2 : 1) : 0;
+    s.music = Slider{SDL_Rect{ox + 170, oy + 95, 240, 20}, profile.music_volume, 10};
+    s.sound = Slider{SDL_Rect{ox + 170, oy + 150, 240, 20}, profile.sound_volume, 10};
+    s.scroll = Slider{SDL_Rect{ox + 170, oy + 205, 240, 20}, profile.scroll_speed, 10};
+    s.taunts = CheckBox{SDL_Rect{ox + 170, oy + 250, 28, 24}, profile.audio_taunts};
+    s.one_click = CheckBox{SDL_Rect{ox + 170, oy + 276, 28, 24}, profile.one_click_garrison};
+    s.two_button = CheckBox{SDL_Rect{ox + 170, oy + 302, 28, 24}, profile.two_button_mouse};
+    s.no_selection_limit = CheckBox{SDL_Rect{ox + 170, oy + 328, 28, 24}, profile.no_selection_limit};
+    s.production_queue = CheckBox{SDL_Rect{ox + 410, oy + 250, 28, 24}, profile.production_queue};
+    s.groups = CheckBox{SDL_Rect{ox + 410, oy + 300, 28, 24}, profile.show_groups};
+    s.side_buttons = CheckBox{SDL_Rect{ox + 40, oy + 372, 24, 22}, profile.show_side_buttons};
+    s.simulated_mouse = CheckBox{SDL_Rect{ox + 220, oy + 372, 24, 22}, profile.simulated_mouse};
+    s.vsync = CheckBox{SDL_Rect{ox + 40, oy + 350, 24, 22}, profile.vsync};
+    s.fps_index = profile.fps_limit >= 120 ? 2 : profile.fps_limit >= 90 ? 1 : 0;
+    s.hud_index = profile.panel_size >= 120 ? 2 : profile.panel_size >= 105 ? 1 : 0;
 }
 
 void DrawOptionsDialog(SDL_Renderer* r, int w, int h) {
     const Theme& theme = GameDialogTheme(Sin::kGameDialog, w, h);
-    DrawBackground(r, theme);
-    DrawTitle(r, theme, Sin::kGameDialog, 9274);
+    const SDL_Rect panel = OptionsPanel(w, h);
+    if (const PauseArt& art = PauseArtOf(r); art.parchment != nullptr) {
+        SDL_RenderCopy(r, art.parchment, nullptr, &panel);
+    } else {
+        SDL_SetRenderDrawColor(r, 205, 180, 140, 255);
+        SDL_RenderFillRect(r, &panel);
+        DrawBevel(r, theme, panel, false);
+    }
+    DrawText(r, Text::kBlackletter14, panel.x + panel.w / 2, panel.y + 12, Get(9274),
+             SDL_Color{60, 35, 10, 255}, SDL_Color{240, 220, 170, 255}, Align::Centre);
     Shared& s = S();
-    const OptionsLayout l = OptionsRects(theme);
+    const OptionsLayout l = OptionsRects(w, h);
+    const int ox = panel.x, oy = panel.y;
     const SDL_Color ink = {0, 0, 0, 255};
-    DrawText(r, Text::kGeorgia10B, l.label_right, l.sizes[0].y + 6, Get(9521), ink, ink,
+    DrawText(r, Text::kGeorgia10B, l.label_right, l.sizes[0].y + 6, "宽屏", ink, ink,
              Align::Right, false);
-    static const int kSizeNames[3] = {9522, 9523, 9524};
+    static const char* kWidthNames[3] = {"关", "开", "镜头区域上方叠加"};
     for (int i = 0; i < 3; ++i) {
-        Button b{l.sizes[i], Get(kSizeNames[i]), Text::kGeorgia10B};
+        Button b{l.sizes[i], kWidthNames[i], Text::kGeorgia10B};
         State state = StateOf(b, s.mx, s.my, s.held);
         if (i == s.option_size && state == State::Normal) state = State::Selected;
         DrawButton(r, theme, b, state);
@@ -340,15 +483,41 @@ void DrawOptionsDialog(SDL_Renderer* r, int w, int h) {
     // is in no string table.
     DrawCheckBox(r, theme, s.no_selection_limit, s.mx, s.my, s.held);
     DrawText(r, Text::kGeorgia10B, s.no_selection_limit.box.x + s.no_selection_limit.box.w + 10,
-             s.no_selection_limit.box.y + 5, "Disable selection limit", ink, ink, Align::Left, false);
-    DrawSizeSlider(r, theme, s.top_bar, "Top Bar Size");
-    DrawSizeSlider(r, theme, s.panel, "Panel Size");
-    DrawSizeSlider(r, theme, s.text, "Text Size");
+             s.no_selection_limit.box.y + 5, "取消选择上限", ink, ink, Align::Left, false);
+    DrawCheckBox(r, theme, s.vsync, s.mx, s.my, s.held);
+    DrawText(r, Text::kGeorgia10B, s.vsync.box.x + s.vsync.box.w + 8, s.vsync.box.y + 3,
+             "垂直同步", ink, ink, Align::Left, false);
+    static const char* kHudNames[3] = {"小", "中", "大"};
+    DrawText(r, Text::kGeorgia10B, ox + 210, oy + 354, "HUD大小", ink, ink, Align::Left, false);
+    for (int i = 0; i < 3; ++i) {
+        Button b{SDL_Rect{ox + 300 + i * 58, oy + 350, 52, 24}, kHudNames[i], Text::kGeorgia10B};
+        State state = StateOf(b, s.mx, s.my, s.held);
+        if (i == s.hud_index && state == State::Normal) state = State::Selected;
+        DrawButton(r, theme, b, state);
+    }
+    static const int kFps[3] = {60, 90, 120};
+    DrawText(r, Text::kGeorgia10B, ox + 300, oy + 394, "帧数", ink, ink, Align::Left, false);
+    for (int i = 0; i < 3; ++i) {
+        Button b{SDL_Rect{ox + 345 + i * 62, oy + 390, 56, 24},
+                 std::to_string(kFps[i]), Text::kArial8};
+        State state = StateOf(b, s.mx, s.my, s.held);
+        if (i == s.fps_index && state == State::Normal) state = State::Selected;
+        DrawButton(r, theme, b, state);
+    }
     // The overview of what is being made (Profile::Options::production_queue),
     // likewise.
     DrawCheckBox(r, theme, s.production_queue, s.mx, s.my, s.held);
     DrawText(r, Text::kGeorgia10B, s.production_queue.box.x + s.production_queue.box.w + 10,
-             s.production_queue.box.y + 5, "Production Queue", ink, ink, Align::Left, false);
+             s.production_queue.box.y + 5, "生产队列", ink, ink, Align::Left, false);
+    DrawCheckBox(r, theme, s.groups, s.mx, s.my, s.held);
+    DrawText(r, Text::kGeorgia10B, s.groups.box.x + s.groups.box.w + 10,
+             s.groups.box.y + 5, "编队区", ink, ink, Align::Left, false);
+    DrawCheckBox(r, theme, s.side_buttons, s.mx, s.my, s.held);
+    DrawText(r, Text::kGeorgia10B, s.side_buttons.box.x + s.side_buttons.box.w + 10,
+             s.side_buttons.box.y + 5, "左侧按钮", ink, ink, Align::Left, false);
+    DrawCheckBox(r, theme, s.simulated_mouse, s.mx, s.my, s.held);
+    DrawText(r, Text::kGeorgia10B, s.simulated_mouse.box.x + s.simulated_mouse.box.w + 10,
+             s.simulated_mouse.box.y + 5, "模拟鼠标", ink, ink, Align::Left, false);
     Button ok{l.ok, Get(4001), Text::kBlackletter14};
     State state = StateOf(ok, s.mx, s.my, s.held);
     if (state == State::Normal) state = State::Hover;
@@ -361,20 +530,28 @@ void DrawOptionsDialog(SDL_Renderer* r, int w, int h) {
 bool OptionsEventIn(const SDL_Event& e, int w, int h) {
     Shared& s = S();
     const Theme& theme = GameDialogTheme(Sin::kGameDialog, w, h);
-    const OptionsLayout l = OptionsRects(theme);
+    const OptionsLayout l = OptionsRects(w, h);
+    const SDL_Rect panel = OptionsPanel(w, h);
+    const int ox = panel.x, oy = panel.y;
     if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
-        for (Slider* slider : {&s.music, &s.sound, &s.scroll, &s.top_bar, &s.panel, &s.text}) {
+        for (Slider* slider : {&s.music, &s.sound, &s.scroll}) {
             if (DragSlider(*slider, e.button.x, e.button.y)) return false;
         }
-        for (CheckBox* c : {&s.taunts, &s.one_click, &s.two_button, &s.no_selection_limit, &s.production_queue}) {
+        for (CheckBox* c : {&s.taunts, &s.one_click, &s.two_button, &s.no_selection_limit, &s.production_queue, &s.vsync, &s.groups, &s.side_buttons, &s.simulated_mouse}) {
             if (Hit(c->box, e.button.x, e.button.y)) {
                 c->checked = !c->checked;
                 Click();
+                if (c == &s.simulated_mouse) HAL::Touch::SetSimulatedMouse(c->checked);
+                if (c == &s.vsync) {
+                    if (HAL::Window* window = HAL::MainWindow()) {
+                        SDL_RenderSetVSync(window->GetSDLRenderer(), c->checked ? 1 : 0);
+                    }
+                }
                 return false;
             }
         }
     } else if (e.type == SDL_MOUSEMOTION && s.held) {
-        for (Slider* slider : {&s.music, &s.sound, &s.scroll, &s.top_bar, &s.panel, &s.text}) {
+        for (Slider* slider : {&s.music, &s.sound, &s.scroll}) {
             DragSlider(*slider, e.motion.x, e.motion.y);
         }
     } else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) {
@@ -383,15 +560,26 @@ bool OptionsEventIn(const SDL_Event& e, int w, int h) {
                 s.option_size = i;
                 Click();
             }
+            const SDL_Rect fps{ox + 345 + i * 62, oy + 390, 56, 24};
+            if (Hit(fps, e.button.x, e.button.y)) {
+                s.fps_index = i;
+                Click();
+            }
+            const SDL_Rect hud{ox + 300 + i * 58, oy + 350, 52, 24};
+            if (Hit(hud, e.button.x, e.button.y)) {
+                s.hud_index = i;
+                Click();
+            }
         }
         if (Hit(l.ok, e.button.x, e.button.y)) {
             Click();
             auto& profile = Core::Profile::Current();
-            static const int kW[3] = {800, 1024, 1280};
-            static const int kH[3] = {600, 768, 1024};
-            const bool resized = profile.screen_width != kW[s.option_size];
-            profile.screen_width = kW[s.option_size];
-            profile.screen_height = kH[s.option_size];
+            const bool resized = profile.widescreen != (s.option_size > 0) ||
+                                 profile.widescreen_overlay != (s.option_size == 2);
+            profile.widescreen = s.option_size > 0;
+            profile.widescreen_overlay = s.option_size == 2;
+            profile.screen_width = 1024;
+            profile.screen_height = 768;
             profile.music_volume = s.music.value;
             profile.sound_volume = s.sound.value;
             profile.scroll_speed = s.scroll.value;
@@ -400,13 +588,25 @@ bool OptionsEventIn(const SDL_Event& e, int w, int h) {
             profile.two_button_mouse = s.two_button.checked;
             profile.no_selection_limit = s.no_selection_limit.checked;
             profile.production_queue = s.production_queue.checked;
-            profile.top_bar_size = SizeOf(s.top_bar);
-            profile.panel_size = SizeOf(s.panel);
-            profile.text_size = SizeOf(s.text);
+            profile.show_groups = s.groups.checked;
+            profile.show_side_buttons = s.side_buttons.checked;
+            profile.simulated_mouse = s.simulated_mouse.checked;
+            profile.vsync = s.vsync.checked;
+            static const int kFps[3] = {60, 90, 120};
+            profile.fps_limit = kFps[s.fps_index];
+            static const int kHud[3] = {100, 110, 120};
+            profile.top_bar_size = kHud[s.hud_index];
+            profile.panel_size = kHud[s.hud_index];
+            profile.text_size = kHud[s.hud_index];
+            // The three HUD presets are the final word.
+            profile.top_bar_size = kHud[s.hud_index];
+            profile.panel_size = kHud[s.hud_index];
+            profile.text_size = kHud[s.hud_index];
             Core::Profile::Save(profile);
             HAL::Audio::SetVolume(static_cast<float>(profile.sound_volume) / 10.0f);
             Audio::Music::SetVolume(profile.music_volume);
-            // The game is laid out again at the new size at once.
+            // Only an actual resolution change resizes the game frame. HUD
+            // scale is a layout property and must not touch the game view.
             if (resized) {
                 if (HAL::Window* window = HAL::MainWindow()) {
                     window->SetGameSize(profile.widescreen ? window->WideWidth(profile.screen_height)
@@ -434,14 +634,45 @@ void OpenSave() {
     s.save_name.font = Text::kGeorgia10B;
     s.save_name.max_length = 40;
     s.save_name.focused = true;
+    s.save_name.text.clear();
+    s.save_name_ready = false;
 }
 
-void DrawSave(SDL_Renderer* r, int w, int h) {
-    const Theme& theme = GameDialogTheme(Sin::kGameDialog, w, h);
-    DrawBackground(r, theme);
-    DrawTitle(r, theme, Sin::kGameDialog, 9411);
+void DrawSave(SDL_Renderer* r, int w, int h, ECS::Simulation& sim) {
     Shared& s = S();
-    const SaveLayout l = SaveRects(theme);
+    if (!s.save_name_ready) {
+        s.save_name_ready = true;
+        if (s.save_name.text.empty()) {
+            auto& registry = sim.GetRegistry();
+            const auto* me = ECS::Players::Find(registry, Core::LocalPlayer());
+            if (me != nullptr) {
+                std::string base = Core::ConfigManager::Get().GetCivName(me->civ);
+                if (!base.empty()) {
+                    int n = 1;
+                    for (const auto& item : s.saves.items) {
+                        const std::string prefix = base + "_";
+                        if (item.rfind(prefix, 0) == 0) {
+                            try { n = std::max(n, std::stoi(item.substr(prefix.size())) + 1); }
+                            catch (...) {}
+                        }
+                    }
+                    s.save_name.text = base + "_" + std::to_string(n);
+                }
+            }
+        }
+    }
+    const Theme& theme = GameDialogTheme(Sin::kGameDialog, w, h);
+    const SDL_Rect panel = SavePanel(w, h);
+    if (const PauseArt& art = PauseArtOf(r); art.parchment != nullptr) {
+        SDL_RenderCopy(r, art.parchment, nullptr, &panel);
+    } else {
+        SDL_SetRenderDrawColor(r, 205, 180, 140, 255);
+        SDL_RenderFillRect(r, &panel);
+        DrawBevel(r, theme, panel, false);
+    }
+    DrawText(r, Text::kBlackletter14, panel.x + panel.w / 2, panel.y + 16, Get(9411),
+             SDL_Color{60, 35, 10, 255}, SDL_Color{240, 220, 170, 255}, Align::Centre);
+    const SaveLayout l = SaveRects(w, h);
     s.saves.rect = l.list;
     s.save_name.rect = l.field;
     DrawListBox(r, theme, s.saves, s.mx, s.my);
@@ -512,6 +743,8 @@ int StanceIndex(ECS::Diplomacy::Stance stance) {
 }
 
 void OpenDiplomacy(const entt::registry& registry) {
+    Rendering::UIRenderer::SetHelpEnabled(false);
+    Rendering::UIRenderer::SetHudHidden(true);
     Shared& s = S();
     const Core::PlayerId me = Core::LocalPlayer();
     for (int p = 0; p < Core::kMaxPlayers; ++p) {
@@ -522,93 +755,114 @@ void OpenDiplomacy(const entt::registry& registry) {
     s.allied_victory = ECS::Diplomacy::AlliedVictory(registry, me);
 }
 
-SDL_Rect DipButton(const Theme& t, int x, int row) {
-    return SDL_Rect{t.origin.x + x, t.origin.y + kDipRowTop + row * kDipRowPitch - 6, 39, 39};
+SDL_Rect DipButton(const Theme&, int x, int row) {
+    const SDL_Rect p = SavePanel(800, 600);
+    return SDL_Rect{p.x + x, p.y + 70 + row * 34, 26, 26};
 }
-SDL_Rect DipTribute(const Theme& t, int column, int row) {
-    return SDL_Rect{t.origin.x + kDipTributeX[column],
-                    t.origin.y + kDipRowTop + row * kDipRowPitch - 6, 34, 30};
+SDL_Rect DipTribute(const Theme&, int column, int row) {
+    const SDL_Rect p = SavePanel(800, 600);
+    return SDL_Rect{p.x + 470 + column * 34, p.y + 70 + row * 34, 28, 26};
 }
-SDL_Rect DipBottom(const Theme& t, int which) {
-    static const int kX[3] = {35, 267, 498};
-    return SDL_Rect{t.origin.x + kX[which], t.origin.y + 419, 214, 28};
+SDL_Rect DipBottom(const Theme&, int which) {
+    const SDL_Rect p = SavePanel(800, 600);
+    static const int kX[3] = {30, 190, 360};
+    static const int kW[3] = {130, 150, 130};
+    return SDL_Rect{p.x + kX[which], p.y + 350, kW[which], 30};
 }
-SDL_Rect DipAlliedVictory(const Theme& t) { return SDL_Rect{t.origin.x + 340, t.origin.y + 375, 39, 39}; }
+SDL_Rect DipAlliedVictory(const Theme&) {
+    const SDL_Rect p = SavePanel(800, 600);
+    return SDL_Rect{p.x + 250, p.y + 310, 26, 26};
+}
 
 void DrawDiplomacy(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
-    const Theme theme = DiplomacyTheme(w, h);
-    DrawBackground(r, theme);
+    const SDL_Rect p = SavePanel(w, h);
+    const Theme& theme = DiplomacyTheme(w, h);
+    SDL_SetRenderDrawColor(r, 205, 180, 140, 255);
+    SDL_RenderFillRect(r, &p);
+    DrawBevel(r, theme, p, false);
     const auto& registry = sim.GetRegistry();
     Shared& s = S();
-    const int ox = theme.origin.x, oy = theme.origin.y;
-    const SDL_Color ink{0, 0, 0, 255};
-    const SDL_Color white{255, 255, 255, 255};
-    DrawTitle(r, theme, Sin::kDiplomacy, 9851);
-    // The column heads.
-    DrawText(r, Text::kGeorgia9B, ox + kDipNameX, oy + 109, Get(9862), ink, ink, Align::Left, false);
-    DrawText(r, Text::kGeorgia9B, ox + kDipCivX, oy + 109, Get(9852), ink, ink, Align::Centre, false);
-    DrawText(r, Text::kGeorgia9B, ox + kDipTheirX, oy + 93, Get(9865), ink, ink, Align::Centre, false);
-    DrawText(r, Text::kGeorgia9B, ox + kDipTheirX, oy + 109, Get(9866), ink, ink, Align::Centre, false);
-    DrawText(r, Text::kGeorgia9B, ox + 427, oy + 93, Get(9864), ink, ink, Align::Centre, false);
-    for (int i = 0; i < 3; ++i) {
-        DrawText(r, Text::kGeorgia9B, ox + kDipStanceHeadX[i], oy + 109, Get(9853 + (i == 0 ? 0 : i == 1 ? 1 : 2)),
-                 ink, ink, Align::Centre, false);
-    }
     const Core::PlayerId me = Core::LocalPlayer();
     const ECS::Players::Player* mine = ECS::Players::Find(registry, me);
     const bool locked = ECS::Diplomacy::Locked(registry);
     const auto rows = DiplomacyRows(registry);
+    const SDL_Color ink{0, 0, 0, 255};
+    DrawText(r, Text::kBlackletter21B, p.x + p.w / 2, p.y + 8, Get(9851), ink, ink,
+             Align::Centre, false);
+    const int hy = p.y + 48;
+    DrawText(r, Text::kGeorgia9B, p.x + 22, hy, Get(9862), ink, ink, Align::Left, false);
+    DrawText(r, Text::kGeorgia9B, p.x + 170, hy, Get(9852), ink, ink, Align::Centre, false);
+    DrawText(r, Text::kGeorgia9B, p.x + 300, hy, Get(9865), ink, ink, Align::Centre, false);
+    DrawText(r, Text::kGeorgia9B, p.x + 370, hy, Get(9864), ink, ink, Align::Centre, false);
+    for (int i = 0; i < 3; ++i) {
+        DrawText(r, Text::kGeorgia9B, p.x + 360 + i * 35, hy + 18, Get(9853 + i), ink, ink,
+                 Align::Centre, false);
+    }
     for (int row = 0; row < static_cast<int>(rows.size()); ++row) {
-        const Core::PlayerId p = rows[static_cast<size_t>(row)];
-        const ECS::Players::Player* player = ECS::Players::Find(registry, p);
-        const int y = oy + kDipRowTop + row * kDipRowPitch;
-        DrawArt(r, kBanner, 0, ox + kDipNameX - 1, y - 6, p);
-        DrawText(r, Text::kGeorgia9B, ox + kDipNameX, y,
-                 Rendering::UIRenderer::PlayerName(registry, p), white, ink);
+        const Core::PlayerId who = rows[static_cast<size_t>(row)];
+        const ECS::Players::Player* player = ECS::Players::Find(registry, who);
+        const int y = p.y + 82 + row * 34;
+        const HAL::PaletteColor pc = HAL::GraphicCache::Get().GetPlayerColor(who);
+        const SDL_Color pcol{pc.r, pc.g, pc.b, 255};
+        SDL_Rect swatch{p.x + 18, y + 3, 8, 8};
+        SDL_SetRenderDrawColor(r, pc.r, pc.g, pc.b, 255);
+        SDL_RenderFillRect(r, &swatch);
+        DrawText(r, Text::kGeorgia9B, p.x + 30, y,
+                 Rendering::UIRenderer::PlayerName(registry, who), pcol, ink, Align::Left, false);
         if (player != nullptr) {
-            DrawText(r, Text::kGeorgia9B, ox + kDipCivX, y, Get(10230 + player->civ), white, ink,
-                     Align::Centre);
+            DrawText(r, Text::kGeorgia9B, p.x + 170, y, Get(Core::CivNameId(player->civ)), ink,
+                     ink, Align::Centre, false);
         }
-        if (p == me) {
-            // The viewer's own stockpiles, over the tribute buttons.
-            static const Core::ResourceType kKinds[4] = {Core::ResourceType::Wood, Core::ResourceType::Food,
-                                                         Core::ResourceType::Gold, Core::ResourceType::Stone};
+        if (who == me) {
+            static const Core::ResourceType kKinds[4] = {
+                Core::ResourceType::Wood, Core::ResourceType::Food,
+                Core::ResourceType::Gold, Core::ResourceType::Stone};
             for (int c = 0; c < 4 && mine != nullptr; ++c) {
-                DrawText(r, Text::kGeorgia9B, ox + kDipTributeX[c] + 17, y,
-                         std::to_string(ECS::Players::Stock(*mine, kKinds[c])), white, ink, Align::Centre);
+                DrawText(r, Text::kGeorgia9B, p.x + 484 + c * 34, y,
+                         std::to_string(ECS::Players::Stock(*mine, kKinds[c])), ink, ink,
+                         Align::Centre, false);
             }
             continue;
         }
-        const ECS::Diplomacy::Stance theirs = ECS::Diplomacy::StanceOf(registry, p, me);
-        DrawText(r, Text::kGeorgia9B, ox + kDipTheirX, y, Get(9853 + StanceIndex(theirs)), white, ink,
-                 Align::Centre);
+        const ECS::Diplomacy::Stance theirs = ECS::Diplomacy::StanceOf(registry, who, me);
+        DrawText(r, Text::kGeorgia9B, p.x + 300, y, Get(9853 + StanceIndex(theirs)), ink, ink,
+                 Align::Centre, false);
         for (int i = 0; i < 3; ++i) {
-            const SDL_Rect b = DipButton(theme, kDipStanceX[i], row);
-            const bool chosen = s.stance[p] == i;
-            const bool down = !locked && s.held && Hit(b, s.mx, s.my);
-            DrawButtonArt(r, theme, (chosen ? 6 : 4) + (down ? 1 : 0), b.x, b.y);
+            const SDL_Rect b = DipButton(theme, 360 + i * 35, row);
+            const bool chosen = s.stance[who] == i;
+            SDL_SetRenderDrawColor(r, chosen ? 150 : 120, chosen ? 105 : 90, 60, 255);
+            SDL_RenderFillRect(r, &b);
+            DrawBevel(r, theme, b, !locked && s.held && Hit(b, s.mx, s.my));
         }
         for (int c = 0; c < 4; ++c) {
             const SDL_Rect b = DipTribute(theme, c, row);
+            SDL_SetRenderDrawColor(r, 190, 165, 125, 255);
+            SDL_RenderFillRect(r, &b);
+            DrawBevel(r, theme, b, false);
             DrawArt(r, kTributeIcons, kDipTributeFrame[c], b.x, b.y);
-            if (s.tribute[p][c] > 0) {
-                DrawTextIn(r, Text::kGeorgia9B, b, std::to_string(s.tribute[p][c]), white, ink);
+            if (s.tribute[who][c] > 0) {
+                DrawTextIn(r, Text::kGeorgia9B, b, std::to_string(s.tribute[who][c]), ink, ink);
             }
         }
     }
-    // Allied victory, the help button, and the three at the foot.
     const SDL_Rect av = DipAlliedVictory(theme);
-    DrawButtonArt(r, theme, s.allied_victory ? 2 : 0, av.x, av.y);
-    DrawText(r, Text::kGeorgia9B, av.x + 46, av.y + 11, Get(9857), white, ink);
-    Button help{SDL_Rect{ox + 684, oy + 381, 28, 28}, "?", Text::kBlackletter14};
-    DrawButton(r, theme, help, StateOf(help, s.mx, s.my, s.held));
-    const int labels[3] = {9858, 9859, 9275};
+    SDL_SetRenderDrawColor(r, s.allied_victory ? 150 : 120, s.allied_victory ? 105 : 90, 60, 255);
+    SDL_RenderFillRect(r, &av);
+    DrawBevel(r, theme, av, false);
+    DrawText(r, Text::kGeorgia9B, av.x + av.w + 8, av.y + 4, Get(9857), ink, ink,
+             Align::Left, false);
+    const SDL_Rect help{p.x + p.w - 34, p.y + 312, 24, 24};
+    SDL_SetRenderDrawColor(r, 205, 180, 140, 255);
+    SDL_RenderFillRect(r, &help);
+    DrawBevel(r, theme, help, false);
+    DrawTextIn(r, Text::kBlackletter14, help, "?", ink, ink, false);
+    static const int kLabels[3] = {9858, 9859, 9275};
     for (int i = 0; i < 3; ++i) {
-        Button b{DipBottom(theme, i), Get(labels[i]), Text::kBlackletter14};
-        State state = StateOf(b, s.mx, s.my, s.held);
-        // OK is the dialog's default, its label in the focus colour.
-        if (i == 0 && state == State::Normal) state = State::Hover;
-        DrawButton(r, theme, b, state);
+        const SDL_Rect b = DipBottom(theme, i);
+        SDL_SetRenderDrawColor(r, 205, 180, 140, 255);
+        SDL_RenderFillRect(r, &b);
+        DrawBevel(r, theme, b, false);
+        DrawTextIn(r, Text::kBlackletter14, b, Get(kLabels[i]), ink, ink, false);
     }
 }
 
@@ -698,26 +952,44 @@ bool DiplomacyClick(ECS::Simulation& sim, int x, int y, int w, int h) {
 // instructions. The hints page is an empty line, string 10911 (which the DLL
 // lacks) and the hints; without hints the tabs are not there. A random map's
 // page is the victory condition's text for the kind of game.
-int VictoryText(const entt::registry& registry) {
+std::string VictoryText(const entt::registry& registry) {
     const auto* setup = registry.ctx().find<Core::GameSetup>();
-    const bool regicide = setup != nullptr && setup->regicide;
-    const Core::VictoryKind kind = setup != nullptr ? setup->victory : Core::VictoryKind::Standard;
-    switch (kind) {
-    case Core::VictoryKind::Conquest:  return regicide ? 9849 : 9823;
-    case Core::VictoryKind::TimeLimit: return regicide ? 9847 : 9821;
-    case Core::VictoryKind::Score:     return regicide ? 9848 : 9822;
-    default:                           return regicide ? 9846 : 9820;
+    if (setup == nullptr) return Get(9820);
+    // The game types' own official descriptions.
+    if (setup->supreme_king) {
+        return "你的国王必须存活到最后。如果你的国王死亡，你将被淘汰出局。";
+    }
+    if (setup->king_of_the_hill) return Get(30174);
+    if (setup->relic_victory) return Get(30178);
+    if (setup->treaty) return Get(170035) + " " + Get(30190);
+    if (setup->sudden_death) return "突然死亡: 每位玩家只有一个城镇中心，失去即被淘汰。";
+    if (setup->wonder_race) return Get(30175);
+    if (setup->defend_wonder) return Get(30176);
+    if (setup->death_match) return Get(30172);
+    if (setup->regicide) return Get(30171);
+    switch (setup->victory) {
+    case Core::VictoryKind::Conquest:  return Get(9823);
+    case Core::VictoryKind::TimeLimit: return Get(9821);
+    case Core::VictoryKind::Score:     return Get(9822);
+    default:                           return Get(30190);
     }
 }
 
-constexpr SDL_Rect kObjTitle = {40, 18, 396, 40};
-constexpr SDL_Rect kObjText = {40, 66, 385, 359};
-constexpr SDL_Rect kObjTabs[2] = {{31, 425, 116, 63}, {148, 425, 116, 63}};
+constexpr SDL_Rect kObjTitle = {30, 8, 420, 36};
+constexpr SDL_Rect kObjText = {30, 44, 430, 286};
+constexpr SDL_Rect kObjTabs[2] = {{22, 334, 110, 30}, {138, 334, 110, 30}};
 constexpr int kObjTabFrame[2] = {0, 2};
 constexpr int kObjTabLabel[2] = {10910, 10912};
-constexpr SDL_Rect kObjOk = {270, 445, 145, 30};
+constexpr SDL_Rect kObjOk = {250, 344, 120, 28};
 constexpr uint32_t kObjTabArt = 53005;   // objtabs.slp
 constexpr int kObjScrollW = 20;
+
+Theme ObjectivesTheme(int w, int h) {
+    Theme theme = GameDialogTheme(Sin::kObjectives, w, h);
+    const SDL_Rect panel = SavePanel(w, h);
+    theme.origin = SDL_Point{panel.x, panel.y};
+    return theme;
+}
 
 SDL_Rect At(const Theme& theme, const SDL_Rect& r) {
     return SDL_Rect{theme.origin.x + r.x, theme.origin.y + r.y, r.w, r.h};
@@ -740,7 +1012,7 @@ std::vector<ObjectiveLine> ObjectivePage(const entt::registry& registry, int tab
     const Scenario::File* file = ECS::Triggers::ScenarioOf(registry);
     if (file == nullptr) {
         page.push_back({" "});
-        page.push_back({Get(VictoryText(registry))});
+        page.push_back({VictoryText(registry)});
         return page;
     }
     if (tab == 1) {
@@ -778,12 +1050,15 @@ std::vector<ObjectiveLine> ObjectiveRows(const entt::registry& registry, int tab
 int ObjectiveRowsShown() { return kObjText.h / PanelPitch(Text::GameFont(22)); }
 
 void DrawObjectives(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
-    const Theme& theme = GameDialogTheme(Sin::kObjectives, w, h);
+    const Theme theme = ObjectivesTheme(w, h);
     Shared& s = S();
     const auto& registry = sim.GetRegistry();
     const bool tabs = !HintsOf(registry).empty();
     if (!tabs) s.objectives_tab = 0;
-    DrawBackground(r, theme);
+    const SDL_Rect panel = SavePanel(w, h);
+    SDL_SetRenderDrawColor(r, 205, 180, 140, 255);
+    SDL_RenderFillRect(r, &panel);
+    DrawBevel(r, theme, panel, false);
     DrawPanelText(r, Text::GameFont(1), At(theme, kObjTitle), Get(kObjTabLabel[s.objectives_tab]),
                   Align::Centre, Down::Centre, false, SinInk(theme));
 
@@ -832,7 +1107,7 @@ void DrawObjectives(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
 
 // A click in the Objectives dialog; true when it closes.
 bool ObjectivesClick(ECS::Simulation& sim, int x, int y, int w, int h) {
-    const Theme& theme = GameDialogTheme(Sin::kObjectives, w, h);
+    const Theme theme = ObjectivesTheme(w, h);
     Shared& s = S();
     if (Hit(ObjectivesClose(theme), x, y)) {
         Click();
@@ -870,16 +1145,15 @@ constexpr int kChatRowTop = 110;
 constexpr int kChatRowPitch = 30;
 
 ChatLayout ChatRects(const Theme& theme) {
-    const int ox = theme.origin.x, oy = theme.origin.y;
-    const SDL_Point size = ParchmentOf(theme, Sin::kChat);
-    const int bottom = oy + size.y - 62;
-    const int third = (size.x - 80 - 20) / 3;
-    return ChatLayout{SDL_Rect{ox + 40, oy + 360, third, 30},
-                      SDL_Rect{ox + 50 + third, oy + 360, third, 30},
-                      SDL_Rect{ox + 60 + 2 * third, oy + 360, third, 30},
-                      SDL_Rect{ox + 40, oy + 405, size.x - 80, 26},
-                      SDL_Rect{ox + size.x / 2 - 170, bottom, 160, 30},
-                      SDL_Rect{ox + size.x / 2 + 10, bottom, 160, 30}};
+    (void)theme;
+    const SDL_Rect p = SavePanel(800, 600);
+    const int third = (p.w - 70) / 3;
+    return ChatLayout{SDL_Rect{p.x + 25, p.y + 255, third, 30},
+                      SDL_Rect{p.x + 35 + third, p.y + 255, third, 30},
+                      SDL_Rect{p.x + 45 + 2 * third, p.y + 255, third, 30},
+                      SDL_Rect{p.x + 25, p.y + 300, p.w - 50, 26},
+                      SDL_Rect{p.x + p.w / 2 - 115, p.y + 350, 105, 30},
+                      SDL_Rect{p.x + p.w / 2 + 10, p.y + 350, 105, 30}};
 }
 
 std::vector<Core::PlayerId> Others(const entt::registry& registry) {
@@ -894,7 +1168,9 @@ std::vector<Core::PlayerId> Others(const entt::registry& registry) {
 }
 
 SDL_Rect ChatCheck(const Theme& theme, int row) {
-    return SDL_Rect{theme.origin.x + 40, theme.origin.y + kChatRowTop + row * kChatRowPitch - 8, 39, 39};
+    (void)theme;
+    const SDL_Rect p = SavePanel(800, 600);
+    return SDL_Rect{p.x + 25, p.y + 70 + row * kChatRowPitch - 8, 39, 39};
 }
 
 void OpenChat() {
@@ -904,15 +1180,47 @@ void OpenChat() {
     s.chat.font = Text::kGeorgia10B;
     s.chat.max_length = ECS::Chat::kMostCharacters;
     s.chat.focused = true;
+    HAL::TextInput::Want(HAL::TextInput::Kind::Line);
+    SDL_StartTextInput();
+}
+
+// Every cheat the chat line recognises, in two columns inside the right half
+// of the Chat dialog, above the recipient buttons.
+void DrawCheatList(SDL_Renderer* r, const SDL_Rect& panel) {
+    static const char* const kCodes[] = {
+        "cheese steak jimmy's", "lumberjack", "robin hood", "rock on",
+        "marco", "polo", "aegis", "fast production",
+        "natural wonders", "i r winner", "black death", "wimpywimpywimpy",
+        "how do you turn this on", "to smithereens",
+        "i love the monkey head", "torpedo1", "torpedo2", "torpedo3",
+        "torpedo4", "torpedo5", "torpedo6", "torpedo7", "torpedo8",
+    };
+    const int list_left = panel.x + 372;
+    const int list_w = panel.w - 372 - 14;
+    const int col_w = list_w / 2;
+    const int top = panel.y + 66;
+    const int row_h = 13;
+    const SDL_Color ink{35, 20, 8, 255};
+    const SDL_Color dim{90, 65, 35, 255};
+    Text::Draw(r, Text::kGeorgia8B, list_left, top - 17, "作弊代码", dim);
+    for (size_t i = 0; i < std::size(kCodes); ++i) {
+        const int col = static_cast<int>(i) >= 12 ? 1 : 0;
+        const int row = static_cast<int>(i) % 12;
+        Text::Draw(r, Text::kGeorgia8B, list_left + col * col_w, top + row * row_h,
+                   kCodes[i], ink);
+    }
 }
 
 void DrawChat(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
     const Theme& theme = GameDialogTheme(Sin::kChat, w, h);
-    DrawBackground(r, theme);
+    const SDL_Rect panel = SavePanel(w, h);
+    SDL_SetRenderDrawColor(r, 205, 180, 140, 255);
+    SDL_RenderFillRect(r, &panel);
+    DrawBevel(r, theme, panel, false);
     DrawTitle(r, theme, Sin::kChat, 9832);
     Shared& s = S();
     const SDL_Color ink{0, 0, 0, 255};
-    DrawText(r, Text::kGeorgia10B, theme.origin.x + 40, theme.origin.y + 80, Get(9831), ink, ink,
+    DrawText(r, Text::kGeorgia10B, panel.x + 25, panel.y + 48, Get(9831), ink, ink,
              Align::Left, false);
     const auto& registry = sim.GetRegistry();
     const auto others = Others(registry);
@@ -921,7 +1229,7 @@ void DrawChat(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
         const SDL_Rect box = ChatCheck(theme, row);
         DrawButtonArt(r, theme, s.hears[p] ? 2 : 0, box.x, box.y);
         const HAL::PaletteColor c = HAL::GraphicCache::Get().GetPlayerColor(p);
-        DrawText(r, Text::kGeorgia10B, box.x + 50, theme.origin.y + kChatRowTop + row * kChatRowPitch,
+        DrawText(r, Text::kGeorgia10B, box.x + 50, box.y + 8,
                  Rendering::UIRenderer::PlayerName(registry, p), SDL_Color{c.r, c.g, c.b, 255}, ink);
     }
     const ChatLayout l = ChatRects(theme);
@@ -933,6 +1241,7 @@ void DrawChat(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
     s.chat.rect = l.field;
     s.chat.font = Text::kGeorgia10B;
     DrawTextField(r, theme, s.chat);
+    DrawCheatList(r, panel);
     Button ok{l.ok, Get(4001), Text::kBlackletter14};
     State state = StateOf(ok, s.mx, s.my, s.held);
     if (state == State::Normal) state = State::Hover;
@@ -998,6 +1307,13 @@ bool ChatClick(ECS::Simulation& sim, int x, int y, int w, int h) {
         }
         return false;
     }
+    if (Hit(l.field, x, y)) {
+        s.chat.focused = true;
+        HAL::TextInput::Want(HAL::TextInput::Kind::Line);
+        SDL_StartTextInput();
+        HAL::TextInput::Pressed(x, y);
+        return false;
+    }
     if (Hit(l.ok, x, y)) {
         Click();
         SendChat(registry, s.chat.text, s.hears);
@@ -1048,6 +1364,10 @@ int TitleOf(Dialog d) {
 
 int g_w = 1024;
 int g_h = 768;
+float g_dialog_scale = 1.0f;
+int g_dialog_offx = 0;
+int g_dialog_offy = 0;
+bool g_dialog_scaled = false;
 
 } // namespace
 
@@ -1102,7 +1422,25 @@ void GameOver(bool won, bool single_player) {
     HAL::Audio::Play(won ? Audio::InterfaceSound::kWon : Audio::InterfaceSound::kLost, 1.0f, 0.0f);
 }
 
-bool HandleEvent(const SDL_Event& e, ECS::Simulation& sim) {
+void Update() {
+    Shared& s = S();
+    if (s.dialog == Dialog::None && s.over_message >= 0 && !s.ended &&
+        SDL_GetTicks() - s.over_at > 1500) {
+        s.ended = true;
+        s.outcome = Outcome::Ended;
+    }
+}
+
+bool HandleEvent(const SDL_Event& raw, ECS::Simulation& sim) {
+    SDL_Event e = raw;
+    if (g_dialog_scaled && (e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_MOUSEBUTTONUP ||
+                            e.type == SDL_MOUSEMOTION)) {
+        e.button.x = static_cast<int>((raw.button.x - g_dialog_offx) / g_dialog_scale);
+        e.button.y = static_cast<int>((raw.button.y - g_dialog_offy) / g_dialog_scale);
+        e.motion.x = e.button.x;
+        e.motion.y = e.button.y;
+    }
+
     Shared& s = S();
     if (e.type == SDL_MOUSEMOTION) { s.mx = e.motion.x; s.my = e.motion.y; }
     // A button goes down and up where the mouse is.
@@ -1118,8 +1456,12 @@ bool HandleEvent(const SDL_Event& e, ECS::Simulation& sim) {
         const SDL_Keycode key = e.key.keysym.sym;
         namespace HK = Core::Hotkeys;
         if (s.dialog == Dialog::None) {
-            // F10 is the menu's own key, not one of the table's.
-            if (key == SDLK_F10) { Open(Dialog::Menu); return true; }
+            // F10 is the menu's own key, not one of the table's. The
+            // Android back gesture opens the same pause menu.
+            if (key == SDLK_F10 || key == SDLK_AC_BACK || key == SDLK_ESCAPE) {
+                Open(Dialog::Menu);
+                return true;
+            }
             if (HK::Is(e.key, HK::kGameCommands, HK::kPause)) { TogglePause(); return true; }
             if (HK::Is(e.key, HK::kGameCommands, HK::kDiplomacy)) { Open(Dialog::Diplomacy); return true; }
             if (HK::Is(e.key, HK::kGameCommands, HK::kObjectives)) { Open(Dialog::Objectives); return true; }
@@ -1143,7 +1485,8 @@ bool HandleEvent(const SDL_Event& e, ECS::Simulation& sim) {
             s.dialog = Dialog::None;
             return true;
         }
-        if (key == SDLK_ESCAPE && s.dialog != Dialog::None && s.dialog != Dialog::Achievements) {
+        if ((key == SDLK_ESCAPE || key == SDLK_AC_BACK) &&
+            s.dialog != Dialog::None && s.dialog != Dialog::Achievements) {
             s.dialog = s.dialog == Dialog::Confirm ? Dialog::Menu : Dialog::None;
             return true;
         }
@@ -1186,7 +1529,7 @@ bool HandleEvent(const SDL_Event& e, ECS::Simulation& sim) {
             return true;
         }
         const Theme& theme = GameDialogTheme(Sin::kGameDialog, g_w, g_h);
-        const SaveLayout l = SaveRects(theme);
+        const SaveLayout l = SaveRects(g_w, g_h);
         if (up && Hit(l.save, x, y) && !s.save_name.text.empty()) {
             Click();
             s.chosen_name = s.save_name.text;
@@ -1213,11 +1556,30 @@ bool HandleEvent(const SDL_Event& e, ECS::Simulation& sim) {
             s.objectives_scroll = std::clamp(s.objectives_scroll - e.wheel.y, 0, most);
         }
         break;
+    case Dialog::Cheats: {
+        if (!up) break;
+        if (auto* setup = sim.GetRegistry().ctx().find<Core::GameSetup>()) setup->cheats = true;
+        bool handled = false;
+        for (int i = 0; i < static_cast<int>(std::size(kCheats)); ++i) {
+            if (!Hit(CheatButtonRect(i, g_w, g_h), x, y)) continue;
+            Click();
+            ECS::Cheats::Apply(sim.GetRegistry(), sim.GetGrid(), Core::LocalPlayer(),
+                               kCheats[i].code);
+            handled = true;
+            break;
+        }
+        if (!handled && Hit(SDL_Rect{(g_w - kCheatPanelW) / 2 + kCheatPanelW - 114,
+                                    (g_h - kCheatPanelH) / 2 + kCheatPanelH - 46, 92, 30}, x, y)) {
+            Click();
+            s.dialog = Dialog::Menu;
+        }
+        break;
+    }
     case Dialog::Menu: {
         if (!up) break;
         const Theme& theme = MenuTheme(g_w, g_h);
         for (int i = 0; i < static_cast<int>(std::size(kMenuButtons)); ++i) {
-            if (!Hit(MenuButtonRect(theme, i), x, y)) continue;
+            if (!Hit(MenuButtonRect(theme, i, g_w, g_h), x, y)) continue;
             Click();
             const MenuButton& b = kMenuButtons[i];
             if (b.confirm >= 0) {
@@ -1288,9 +1650,35 @@ bool HandleEvent(const SDL_Event& e, ECS::Simulation& sim) {
 }
 
 void Draw(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
+    Shared& s = S();
+    g_dialog_scaled = s.dialog != Dialog::None && s.dialog != Dialog::Achievements;
+    if (g_dialog_scaled) {
+        constexpr int lw = 800, lh = 600;
+        const float sc = std::min(static_cast<float>(w) / lw, static_cast<float>(h) / lh);
+        g_dialog_scale = sc;
+        g_dialog_offx = (w - static_cast<int>(lw * sc)) / 2;
+        g_dialog_offy = (h - static_cast<int>(lh * sc)) / 2;
+        const SDL_Rect viewport{g_dialog_offx, g_dialog_offy, static_cast<int>(lw * sc),
+                                static_cast<int>(lh * sc)};
+        SDL_RenderSetViewport(r, &viewport);
+        SDL_RenderSetScale(r, sc, sc);
+        w = lw;
+        h = lh;
+        if (s.dialog != Dialog::Menu && s.dialog != Dialog::Cheats) {
+            SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+            const SDL_Rect shade{0, 0, lw, lh};
+            SDL_SetRenderDrawColor(r, 0, 0, 0, 120);
+            SDL_RenderFillRect(r, &shade);
+        }
+    } else {
+        g_dialog_scale = 1.0f;
+        g_dialog_offx = g_dialog_offy = 0;
+    }
     g_w = w;
     g_h = h;
-    Shared& s = S();
+    Rendering::UIRenderer::SetHelpEnabled(s.dialog == Dialog::None);
+    Rendering::UIRenderer::SetHudHidden(s.dialog == Dialog::Diplomacy);
+    HAL::Touch::SetUiOnly(s.dialog != Dialog::None);
     // The message at the end of the game, large, in the middle of the view.
     if (s.over_message >= 0 && s.dialog == Dialog::None) {
         DrawText(r, Text::kBlackletter28B, w / 2, h / 2 - 60, Get(s.over_message),
@@ -1307,6 +1695,7 @@ void Draw(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
     switch (s.dialog) {
     case Dialog::None: break;
     case Dialog::Menu: DrawMenu(r, w, h); break;
+    case Dialog::Cheats: DrawCheats(r, w, h); break;
     case Dialog::Confirm: DrawConfirm(r, w, h); break;
     case Dialog::Achievements: {
         // Why the screen is open decides its buttons: the game going on, or
@@ -1319,7 +1708,7 @@ void Draw(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
         Achievements::Draw(r, sim, w, h, s.achievements, s.mx, s.my, s.held);
         break;
     }
-    case Dialog::SaveGame: DrawSave(r, w, h); break;
+    case Dialog::SaveGame: DrawSave(r, w, h, sim); break;
     case Dialog::Objectives: DrawObjectives(r, sim, w, h); break;
     case Dialog::Options: DrawOptionsDialog(r, w, h); break;
     case Dialog::Chat: DrawChat(r, sim, w, h); break;
@@ -1333,6 +1722,16 @@ void Draw(SDL_Renderer* r, ECS::Simulation& sim, int w, int h) {
         DrawDiplomacy(r, sim, w, h);
         break;
     default: DrawPlaceholder(r, SinOf(s.dialog), TitleOf(s.dialog), w, h); break;
+    }
+    if (g_dialog_scaled) {
+        SDL_RenderSetScale(r, 1.0f, 1.0f);
+        SDL_RenderSetViewport(r, nullptr);
+    }
+    // Leave the renderer on the whole window; the next frame's world must not
+    // inherit the dialog's 4:3 viewport.
+    if (g_dialog_scaled) {
+        SDL_RenderSetViewport(r, nullptr);
+        SDL_RenderSetScale(r, 1.0f, 1.0f);
     }
 }
 

@@ -39,6 +39,7 @@
 namespace ECS::Combat {
 
 namespace {
+constexpr int kRelicClass = 42;
 
 namespace R = Core::Rules;
 using Components::Combat;
@@ -212,7 +213,8 @@ entt::entity FindTarget(const entt::registry& registry, const Physics::Grid& gri
         if (other == self || !Alive(registry, other)) return;
         if (!Hostile(registry, self, other)) return;
         const R::UnitRules* rules = DefendingRules(registry, other);
-        if (rules == nullptr || !Search::Holds(sought, rules->cls)) return;
+        if (rules == nullptr || rules->cls == kRelicClass ||
+            !Search::Holds(sought, rules->cls)) return;
         // A foundation not yet begun is nobody's target.
         if (!Buildings::Begun(registry, other)) return;
         const Core::Fixed32 gap = Gap(registry, self, other);
@@ -258,7 +260,8 @@ entt::entity FindPrey(const entt::registry& registry, entt::entity self, const R
     Nearby::ForEachNear(candidates, here, sight, [&](entt::entity e) {
         if (e == self || !Alive(registry, e) || !Hostile(registry, self, e)) return;
         const R::UnitRules* rules = DefendingRules(registry, e);
-        if (rules == nullptr || !Search::Holds(sought, rules->cls)) return;
+        if (rules == nullptr || rules->cls == kRelicClass ||
+            !Search::Holds(sought, rules->cls)) return;
         const auto& there = registry.get<Components::Transform>(e).position;
         const Core::Fixed32 apart = Core::FixedMath::Distance(there.x - here.x, there.y - here.y);
         if (apart > sight) return;
@@ -338,7 +341,6 @@ const Core::Fixed32 kHelpReach = Core::Fixed32(3);
 const Core::Fixed32 kAggressiveHelpMost = Core::Fixed32(12);
 // A relic, and the relic cart: nothing a villager takes on.
 constexpr int kArtifactClass = 1;
-constexpr int kRelicClass = 42;
 // How far a villager runs from another player's attacker: this many times
 // what it walks in a second.
 constexpr int kRunSeconds = 2;
@@ -1052,6 +1054,11 @@ void Warn(entt::registry& registry, Physics::Grid& grid, entt::entity target, en
 void Hurt(entt::registry& registry, Physics::Grid& grid, entt::entity target,
           Core::Fixed32 amount, entt::entity attacker, int attacker_player) {
     if (!Alive(registry, target)) return;
+    // A relic is a holy object, not a destructible: only a monk may move it.
+    if (const auto* id = registry.try_get<Components::Identity>(target)) {
+        const R::UnitRules* rules = R::Unit(id->unit_id);
+        if (rules != nullptr && rules->cls == kRelicClass) return;
+    }
     auto& health = registry.get<Components::Health>(target);
     health.wound = health.wound + amount;
     const int whole = health.wound.ToInt();
@@ -1265,12 +1272,50 @@ void Update(entt::registry& registry, Physics::Grid& grid, int32_t dt_ms) {
                 }
                 break;
             }
-            if (!InReach(*rules, Gap(registry, self, combat.target), kDisengageSlack)) {
+            const Core::Fixed32 gap = Gap(registry, self, combat.target);
+            // Units with a minimum range -- the Organ Gun -- must back off
+            // when something closes in, but still fire point-blank instead of
+            // standing in a chase loop.
+            if (Shoots(*rules) && rules->min_range.value > 0 &&
+                gap < rules->min_range) {
+                const auto* aim_at = registry.try_get<Components::Transform>(combat.target);
+                const auto& here = registry.get<Components::Transform>(self).position;
+                const bool retreating = [&] {
+                    const auto* path = registry.try_get<Components::Path>(self);
+                    return path != nullptr && path->current_waypoint_index < path->waypoints.size();
+                }();
+                if (aim_at != nullptr && !retreating) {
+                    Core::Fixed32 dx = here.x - aim_at->position.x;
+                    Core::Fixed32 dy = here.y - aim_at->position.y;
+                    Core::Fixed32 len = Core::FixedMath::Distance(dx, dy);
+                    if (len.value <= 0) len = Core::Fixed32(1);
+                    const Core::Fixed32 back = rules->min_range + Core::Fixed32(3) / Core::Fixed32(4);
+                    if (back.value > 0) {
+                        Components::Path path;
+                        path.waypoints.push_back({here.x + dx * back / len,
+                                                  here.y + dy * back / len});
+                        path.goal = path.waypoints.back();
+                        path.has_goal = true;
+                        path.sent = true;
+                        registry.emplace_or_replace<Components::Path>(self, std::move(path));
+                    }
+                }
+                if (combat.reload_ms <= 0 && combat.swing_ms <= 0 && facing) {
+                    StartSwing(registry, self, combat, *rules);
+                }
+                break;
+            }
+            if (gap > rules->max_range + kDisengageSlack) {
                 combat.state = CombatState::Chasing;
                 combat.chase_ms = 0;
                 break;
             }
-            if (combat.reload_ms <= 0 && facing) StartSwing(registry, self, combat, *rules);
+            // Do not restart the attack graphic while the previous swing is
+            // still playing: a reload shorter than the animation made fast
+            // attackers snap back to frame 0 and look stuck.
+            if (combat.reload_ms <= 0 && combat.swing_ms <= 0 && facing) {
+                StartSwing(registry, self, combat, *rules);
+            }
             break;
         }
         }

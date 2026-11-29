@@ -431,11 +431,28 @@ void Attack(entt::registry& registry, const Physics::Grid& grid, const Core::Att
 }
 
 void PutToWork(entt::registry& registry, entt::entity worker_entity, entt::entity site) {
+    auto& worker = registry.get<Components::Worker>(worker_entity);
+    // The gathering it leaves for the site is what it goes back to once the
+    // site stands, as a Conquerors villager does.
+    const bool gathering = worker.job == Components::VillagerJob::Forage ||
+                           worker.job == Components::VillagerJob::Lumber ||
+                           worker.job == Components::VillagerJob::Gold ||
+                           worker.job == Components::VillagerJob::Mine ||
+                           worker.job == Components::VillagerJob::Hunt ||
+                           worker.job == Components::VillagerJob::Shepherd ||
+                           worker.job == Components::VillagerJob::Fish;
+    if (gathering && registry.valid(worker.target_resource) &&
+        registry.all_of<Components::Resource>(worker.target_resource)) {
+        worker.return_resource = worker.target_resource;
+        worker.return_job = worker.job;
+    } else {
+        worker.return_resource = entt::null;
+        worker.return_job = Components::VillagerJob::None;
+    }
     DropCurrentJob(registry, worker_entity);
     // Routing is the worker system's: it walks to the edge of the footprint
     // rather than into it.
     registry.remove<Components::Path>(worker_entity);
-    auto& worker = registry.get<Components::Worker>(worker_entity);
     worker.state = Core::UnitState::Building;
     worker.target_building = site;
     // The resource it worked before is no longer its job.
@@ -457,6 +474,15 @@ void Mend(entt::registry& registry, entt::entity worker_entity, entt::entity tar
 void Build(entt::registry& registry, Physics::Grid& grid, const Core::BuildCommand& cmd) {
     if (!Commands(registry, cmd.worker, cmd.player)) return;
     if (!registry.all_of<Components::Worker>(cmd.worker)) return;
+    // A negative unit id names an existing foundation by entity id: a
+    // right-click on a site joins it without placing or paying again.
+    if (cmd.unit_id < -1) {
+        const entt::entity site = static_cast<entt::entity>(-(cmd.unit_id + 2));
+        if (registry.valid(site) && registry.all_of<Components::Building>(site)) {
+            PutToWork(registry, cmd.worker, site);
+        }
+        return;
+    }
     // A Gate button turns to the wall it is put on: which of the dat's four
     // gates goes up depends on the wall under it.
     int unit_id = cmd.unit_id;
@@ -759,6 +785,12 @@ void Execute(entt::registry& registry, Physics::Grid& grid, const Core::Command&
                 DropCurrentJob(registry, cmd.unit);
                 registry.remove<Components::Path>(cmd.unit);
                 Monks::Heal(registry, cmd.unit, cmd.target);
+            }
+        } else if constexpr (std::is_same_v<T, Core::DropRelicCommand>) {
+            if (Commands(registry, cmd.unit, cmd.player)) {
+                DropCurrentJob(registry, cmd.unit);
+                registry.remove<Components::Path>(cmd.unit);
+                Relics::Drop(registry, cmd.unit);
             }
         } else if constexpr (std::is_same_v<T, Core::RelicCommand>) {
             if (Commands(registry, cmd.unit, cmd.player) &&

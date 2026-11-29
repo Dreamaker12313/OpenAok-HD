@@ -70,6 +70,23 @@ int CivOf(const entt::registry& registry, Core::PlayerId player) {
     return p != nullptr ? p->civ : 1;
 }
 
+// A graphic's regional variant: HD names building art with the architecture
+// letter as the last character (E, F, M, W, X). Swap it for the owner's set
+// and use that SLP when the data has one.
+int RegionalSlp(const Core::ConfigManager::GraphicInfo& gfx, int civ) {
+    auto& cfg = Core::ConfigManager::Get();
+    const std::string name = cfg.GetGraphicName(gfx.graphic_id);
+    if (name.size() < 2) return gfx.slp_id;
+    char last = name.back();
+    if (std::string("EFMWX").find(last) == std::string::npos) return gfx.slp_id;
+    const std::string& arch = cfg.CivArchitecture(civ);
+    if (arch.size() != 1) return gfx.slp_id;
+    std::string regional = name;
+    regional.back() = arch[0];
+    const auto other = cfg.GetGraphicByName(regional);
+    return other.Valid() ? other.slp_id : gfx.slp_id;
+}
+
 // Building pieces never resolve a companion shadow on their own: a building's
 // shadow spans the whole footprint, so it is one of the composed pieces.
 Components::Sprite PieceSprite(int slp_id, int bias, bool flip, bool shadow,
@@ -411,13 +428,13 @@ int PieceGraphic(const entt::registry& registry, Core::PlayerId owner,
     if (piece.counterpart_of >= 0) {
         const auto other = cfg.GetCounterpartGraphic(
             Players::ArtOf(registry, owner, piece.counterpart_of));
-        if (other.Valid()) return other.slp_id;
+        if (other.Valid()) return RegionalSlp(other, CivOf(registry, owner));
         return piece.slp_id;
     }
     if (piece.unit_id >= 0) {
         const auto gfx = cfg.GetUnitGraphicById(
             Players::ArtOf(registry, owner, piece.unit_id), "idle_graphic0");
-        if (gfx.Valid()) return gfx.slp_id;
+        if (gfx.Valid()) return RegionalSlp(gfx, CivOf(registry, owner));
     }
     return piece.slp_id;
 }
@@ -523,6 +540,18 @@ Site CheckAboveGround(const entt::registry& registry, Core::PlayerId player, int
         if (!seen) return Site::Unexplored;
     }
     const Bounds ground = FootprintBounds({Core::Fixed32(tile_x), Core::Fixed32(tile_y)}, placed);
+    // A standing farm occupies its ground even though its crop is passable.
+    // No building -- a house included -- may be laid over one.
+    auto crops = registry.view<const Components::Building, const Components::Identity,
+                               const Components::Transform>();
+    for (auto crop : crops) {
+        const R::UnitRules* crop_rules = R::Unit(crops.get<const Components::Identity>(crop).unit_id);
+        if (crop_rules == nullptr || !LaysCrop(*crop_rules)) continue;
+        if (crops.get<const Components::Building>(crop).state != Components::BuildingState::Complete) continue;
+        const Bounds field = FootprintBounds(crops.get<const Components::Transform>(crop).position,
+                                             crops.get<const Components::Identity>(crop).unit_id);
+        if (Overlap(ground, field)) return Site::Ground;
+    }
     auto sites = registry.view<const Components::Building, const Components::Identity,
                                const Components::Transform, const Components::Owner>();
     for (auto site : sites) {
@@ -617,6 +646,16 @@ bool Flat(const Physics::Grid& grid, int x, int y) {
     return true;
 }
 
+bool IsDockUnit(int unit_id) {
+    return unit_id == 45 || unit_id == 47 || unit_id == 51 || unit_id == 133;
+}
+
+bool IsWaterTerrain(Core::TerrainType terrain) {
+    return terrain == Core::TerrainType::DeepWater ||
+           terrain == Core::TerrainType::MediumWater ||
+           terrain == Core::TerrainType::ShallowWater;
+}
+
 bool CanPlace(const Physics::Grid& grid, int unit_id, int tile_x, int tile_y) {
     const int placed = PlacedUnit(unit_id);
     bool clear = true;
@@ -625,10 +664,18 @@ bool CanPlace(const Physics::Grid& grid, int unit_id, int tile_x, int tile_y) {
     // water and shore for a dock.
     const R::UnitRules* own = R::Unit(placed);
     const int restriction = own != nullptr ? own->terrain_restriction : -1;
+    const bool dock = IsDockUnit(placed);
     auto& cfg = Core::ConfigManager::Get();
     ForEachFootprintTile(placed, tile_x, tile_y, [&](int x, int y) {
-        if (!grid.InBounds(x, y) || grid.IsBlocked(x, y) ||
-            !R::Buildable(restriction, cfg.GetTerrainArt(grid.GetTile(x, y).terrain).dat_id)) {
+        if (!grid.InBounds(x, y) || grid.IsBlocked(x, y)) {
+            clear = false;
+            return;
+        }
+        const Core::TerrainType terrain = grid.GetTile(x, y).terrain;
+        // The HD deep/medium water ids fall outside the dat's dock
+        // placement list; any water is valid under a dock.
+        if (!R::Buildable(restriction, cfg.GetTerrainArt(terrain).dat_id) &&
+            !(dock && IsWaterTerrain(terrain))) {
             clear = false;
             return;
         }
@@ -649,7 +696,10 @@ bool CanPlace(const Physics::Grid& grid, int unit_id, int tile_x, int tile_y) {
         const bool under_rule = own->placement_terrain[0] >= 0 || own->placement_terrain[1] >= 0;
         const bool side_rule =
             own->placement_side_terrain[0] >= 0 || own->placement_side_terrain[1] >= 0;
-        if (under_rule && !is_one_of(own->placement_terrain, tile_x, tile_y)) return false;
+        if (under_rule && !is_one_of(own->placement_terrain, tile_x, tile_y) &&
+            !(dock && IsWaterTerrain(grid.GetTile(tile_x, tile_y).terrain))) {
+            return false;
+        }
         if (side_rule) {
             const Footprint f = FootprintOf(placed);
             const int x0 = under_rule ? tile_x : tile_x + f.x.low;

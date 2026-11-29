@@ -1147,8 +1147,15 @@ void Defend(Turn& turn) {
     for (entt::entity e : Defenders(turn)) {
         if (Idle(registry, e) && Distance(Where(registry, e), at) <= reach) idle.push_back(e);
     }
-    const int pct = Sn(turn, Lang::SN::PercentEnemySightedResponse);
-    const size_t send = (idle.size() * static_cast<size_t>(std::max(0, pct)) + 99) / 100;
+    const int script_pct = Sn(turn, Lang::SN::PercentEnemySightedResponse);
+    const bool intruder_in_town = Distance(at, c.home) <= Core::Fixed32(town);
+    // Scripts often leave the response percentage at zero. Defending one's
+    // own town should never be a no-op: answer with at least one soldier,
+    // half the idle garrison inside the town, and the script's share only
+    // for intruders at the edge.
+    const int pct = intruder_in_town ? std::max(50, script_pct) : std::max(0, script_pct);
+    size_t send = (idle.size() * static_cast<size_t>(pct) + 99) / 100;
+    if (send == 0 && !idle.empty()) send = 1;
     for (size_t i = 0; i < send && i < idle.size(); ++i) {
         Give(*turn.registry, *turn.grid, Core::AttackCommand{idle[i], intruder, turn.player});
     }
@@ -1221,8 +1228,12 @@ void AttackNow(Turn& turn) {
     // yet.
     for (const bool sea : {false, true}) {
         std::vector<entt::entity> free = Free(turn, sea);
-        const int pct = Sn(turn, sea ? Lang::SN::PercentAttackBoats : Lang::SN::PercentAttackSoldiers);
-        size_t send = pct <= 0 ? 0 : (free.size() * static_cast<size_t>(pct) + 99) / 100;
+        const int script_pct = Sn(turn, sea ? Lang::SN::PercentAttackBoats
+                                            : Lang::SN::PercentAttackSoldiers);
+        // Keep a steady offensive: scripts that ask for less than half still
+        // commit half of the free soldiers/boats when an attack is called.
+        const int pct = std::max(50, script_pct);
+        size_t send = (free.size() * static_cast<size_t>(pct) + 99) / 100;
         while (send > 0 && !free.empty()) {
             Group g;
             g.units = Cluster(turn, free, send);

@@ -120,7 +120,7 @@ bool CheckFormations() {
     if (verdict == nullptr) {
         run(2);
         Select(reg, spears);
-        Rendering::UIRenderer::Command cmds[Rendering::UIRenderer::kCommandSlots];
+        Rendering::UIRenderer::Command cmds[Rendering::UIRenderer::kCommandSlots]{};
         const int n = Rendering::UIRenderer::BuildCommands(sim, 1024, 768, cmds, Rendering::UIRenderer::kCommandSlots);
         const auto* box = Offered(sim, Kind::Formation, cmds, n);
         const auto* disband = Offered(sim, Kind::Disband, cmds, n);

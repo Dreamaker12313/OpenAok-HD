@@ -41,6 +41,11 @@ struct Show {
 Show OfScenario(int campaign, int scenario, bool beginning);
 // A named show of its own art: "intro".
 Show Custom(const std::string& name);
+// A named show with its campaign's backgrdN.sin/camN.bln, for a manual replay.
+Show Named(const std::string& name, int campaign);
+// The last LoadShow failure, for the manual replay UI.
+const std::string& LastError();
+const std::string& DebugNarration();
 
 // Loads the show and starts its clock at 0. False, and nothing to play,
 // when its files cannot be read; the caller then goes straight on. `sound`

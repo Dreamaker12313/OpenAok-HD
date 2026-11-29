@@ -36,15 +36,19 @@ constexpr Spelling kCodes[] = {
     {"marco", kMarco},
     {"polo", kPolo},
     {"aegis", kAegis},
+    {"fast production", kFastProduction},
     {"natural wonders", kNaturalWonders},
     {"i r winner", kWinner},
     {"black death", kBlackDeath},
     {"wimpywimpywimpy", kWimpy},
     {"how do you turn this on", kCobra},
     {"to smithereens", kSmithereens},
+    {"i love the monkey head", kMonkeyHead},
+    {"vmdl", kCobra},
+    {"vcml", kCobra},
 };
 
-constexpr int kStockCheat = 1000;
+constexpr int kStockCheat = 10000;
 
 uint16_t Bit(Core::PlayerId player) { return static_cast<uint16_t>(1u << (player & 15)); }
 
@@ -55,11 +59,11 @@ Toggles& TogglesOf(entt::registry& registry) {
 
 // A unit of `name` for `player`, stepping out of its first Town Center (or
 // beside its first building, if it has none left).
-void Gift(entt::registry& registry, const Physics::Grid& grid, Core::PlayerId player,
-          const char* name) {
+entt::entity Gift(entt::registry& registry, const Physics::Grid& grid, Core::PlayerId player,
+                  const char* name) {
     auto& cfg = Core::ConfigManager::Get();
     const int unit_id = cfg.GetUnitIdByName(name);
-    if (unit_id < 0) return;
+    if (unit_id < 0) return entt::null;
     const int town_center = cfg.GetUnitIdByName("RTWC");
     entt::entity home = entt::null;
     bool home_is_tc = false;
@@ -73,12 +77,13 @@ void Gift(entt::registry& registry, const Physics::Grid& grid, Core::PlayerId pl
             home_is_tc = tc;
         }
     }
-    if (home == entt::null) return;
+    if (home == entt::null) return entt::null;
     Components::Vector2D at{};
     if (Buildings::Doorstep(registry, grid, home, at,
                             Navigation::LayerOfUnit(registry, grid, player, unit_id))) {
-        Units::Spawn(registry, unit_id, player, at);
+        return Units::Spawn(registry, unit_id, player, at);
     }
+    return entt::null;
 }
 
 bool Allowed(const entt::registry& registry) {
@@ -126,6 +131,7 @@ bool Apply(entt::registry& registry, Physics::Grid& grid, Core::PlayerId player,
     case kMarco: Vision::ToggleExploreAll(registry, player); break;
     case kPolo: Vision::ToggleSeeAll(registry, player); break;
     case kAegis: TogglesOf(registry).aegis ^= Bit(player); break;
+    case kFastProduction: TogglesOf(registry).production ^= Bit(player); break;
     case kNaturalWonders: TogglesOf(registry).nature ^= Bit(player); break;
     case kWinner: Victory::Win(registry, player); break;
     case kWimpy: Victory::Resign(registry, grid, player); break;
@@ -142,6 +148,12 @@ bool Apply(entt::registry& registry, Physics::Grid& grid, Core::PlayerId player,
     }
     case kCobra: Gift(registry, grid, player, "COBRA"); break;
     case kSmithereens: Gift(registry, grid, player, "HDSQD"); break;
+    case kMonkeyHead:
+        if (const entt::entity monkey = Gift(registry, grid, player, "VMDL");
+            monkey != entt::null) {
+            registry.emplace_or_replace<Components::DebugName>(monkey, std::string("VMDL（调试用）"));
+        }
+        break;
     default:
         if (code > kTorpedo && code <= kTorpedo + 8) {
             const auto victim = static_cast<Core::PlayerId>(code - kTorpedo);
@@ -157,6 +169,11 @@ bool Apply(entt::registry& registry, Physics::Grid& grid, Core::PlayerId player,
 bool Aegis(const entt::registry& registry, Core::PlayerId player) {
     const auto* t = registry.ctx().find<Toggles>();
     return t != nullptr && (t->aegis & Bit(player)) != 0;
+}
+
+bool FastProduction(const entt::registry& registry, Core::PlayerId player) {
+    const auto* t = registry.ctx().find<Toggles>();
+    return t != nullptr && (t->production & Bit(player)) != 0;
 }
 
 bool CommandsNature(const entt::registry& registry, Core::PlayerId player) {

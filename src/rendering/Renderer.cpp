@@ -1,4 +1,8 @@
+#include "hal/Touch.h"
+#include "core/Profile.h"
+#include "thor/Thor.h"
 #include "Renderer.h"
+#include "hal/Audio.h"
 #include "Text.h"
 #include "FogRenderer.h"
 #include "TerrainRenderer.h"
@@ -17,6 +21,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <chrono>
 
 namespace Rendering {
@@ -58,7 +63,8 @@ void Renderer::Warm(ECS::Simulation& sim) {
 }
 
 void SetZoom(SDL_Renderer* sdl_r, float zoom) {
-    SDL_RenderSetScale(sdl_r, zoom, zoom);
+    const float base = HAL::MainWindow() != nullptr ? HAL::MainWindow()->WorldScale() : 1.0f;
+    SDL_RenderSetScale(sdl_r, zoom * base, zoom * base);
     int w = 0, h = 0;
     if (SDL_Texture* target = SDL_GetRenderTarget(sdl_r)) {
         SDL_QueryTexture(target, nullptr, nullptr, &w, &h);
@@ -90,11 +96,90 @@ void Renderer::Render(ECS::Simulation& sim, HAL::Window& window, float alpha) {
     int win_h = window.GetHeight();
     // The interface lays itself out for this frame (HudLayout.h).
     SetFrame(win_w, win_h);
+    static bool logged_hud = false;
+    if (!logged_hud) {
+        logged_hud = true;
+        const HudLayout& l = LayoutFor(win_w);
+        std::ofstream log("/dev/null", std::ios::app);
+        if (log) log << "frame=" << win_w << "x" << win_h
+                     << " layout=" << l.width << "x" << l.height
+                     << " panel_top=" << l.panel_top
+                     << " selection=" << l.selection.x << "," << l.selection.y
+                     << " grid=" << l.grid.x << "," << l.grid.y << "\n";
+    }
     
     // Update dynamic viewport size from the actual window
     view_w = static_cast<float>(win_w);
     view_h = static_cast<float>(win_h);
     
+    // Terrain ambience: waves when the view is over water, silence inland.
+    // The channel ignores repeated calls with the same file.
+    {
+        auto& grid0 = sim.GetGrid();
+        const auto centre = Core::IsometricMath::ScreenToWorld(
+            camera_x + view_w * 0.5f, camera_y + view_h * 0.5f);
+        int gx = static_cast<int>(std::floor(centre.first));
+        int gy = static_cast<int>(std::floor(centre.second));
+        if (!grid0.InBounds(gx, gy)) {
+            gx = grid0.GetWidth() / 2;
+            gy = grid0.GetHeight() / 2;
+        }
+        {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                std::ofstream log("/dev/null", std::ios::app);
+                if (log) log << "AMBIENT tile=" << gx << "," << gy
+                             << " cam=" << camera_x << "," << camera_y
+                             << " size=" << grid0.GetWidth() << "x" << grid0.GetHeight() << "\n";
+            }
+        }
+        std::string wanted;
+        if (grid0.InBounds(gx, gy)) {
+            switch (grid0.GetTile(gx, gy).terrain) {
+            case Core::TerrainType::DeepWater:
+            case Core::TerrainType::MediumWater:
+            case Core::TerrainType::ShallowWater:
+                wanted = "wave" + std::to_string(1 + ((gx / 16 + gy / 16) % 5)) + ".wav"; break;
+            case Core::TerrainType::Forest:
+            case Core::TerrainType::PineForest:
+            case Core::TerrainType::SnowForest:
+            case Core::TerrainType::Jungle:
+            case Core::TerrainType::Bamboo:
+                wanted = "jungle" + std::to_string(1 + ((gx / 16 + gy / 16) % 4)) + ".wav"; break;
+            case Core::TerrainType::Snow:
+            case Core::TerrainType::DirtSnow:
+            case Core::TerrainType::GrassSnow:
+            case Core::TerrainType::Ice:
+                wanted = "wind" + std::to_string(1 + ((gx / 16 + gy / 16) % 3)) + ".wav"; break;
+            case Core::TerrainType::Sand:
+            case Core::TerrainType::Beach:
+                wanted = "tf" + std::to_string(1 + ((gx / 16 + gy / 16) % 8)) + "_afr.wav"; break;
+            case Core::TerrainType::Swamp:
+                wanted = "tf" + std::to_string(1 + ((gx / 16 + gy / 16) % 8)) + "_asia.wav"; break;
+            default:
+                wanted = "cricket.wav"; break;
+            }
+        }
+        static std::string ambient_now;
+        static std::string ambient_pending;
+        static Uint32 ambient_pending_since = 0;
+        if (wanted == ambient_now) {
+            ambient_pending.clear();
+        } else {
+            const Uint32 now = SDL_GetTicks();
+            if (wanted != ambient_pending) {
+                ambient_pending = wanted;
+                ambient_pending_since = now;
+            } else if (now - ambient_pending_since >= 1200) {
+                ambient_now = wanted;
+                ambient_pending.clear();
+                if (wanted.empty()) HAL::Audio::StopAmbient();
+                else HAL::Audio::PlayAmbient("../assets/original/Sound/terrain/" + wanted, 0.26f);
+            }
+        }
+    }
+
     // Clamp Camera to Map Bounds
     auto& grid = sim.GetGrid();
     float gw = static_cast<float>(grid.GetWidth());
@@ -118,7 +203,7 @@ void Renderer::Render(ECS::Simulation& sim, HAL::Window& window, float alpha) {
     camera_x = std::max(min_cx, std::min(max_cx, camera_x));
     camera_y = std::max(min_cy, std::min(max_cy, camera_y));
 
-    window.BeginFrame();
+    window.BeginWorld();
     window.Clear(0, 0, 0);   // black beyond the map's edge
     
     SetZoom(sdl_r, camera_zoom);
@@ -162,12 +247,14 @@ void Renderer::Render(ECS::Simulation& sim, HAL::Window& window, float alpha) {
         }
     }
     
+    window.EndWorld();
     SetZoom(sdl_r, 1.0f);
     const int overview = UIRenderer::DrawQueueOverview(sim, sdl_r, win_w, win_h);
     Messages::Draw(sdl_r, win_w, win_h, overview);
     UIRenderer::DrawTimePanels(sim, sdl_r, win_w, win_h);
     UIRenderer::DrawScores(sim, sdl_r, win_w, win_h);
     UIRenderer::DrawInterface(sim, *this, sdl_r, win_w, win_h);
+    Thor::Frame(sim, *this, sdl_r, win_w, win_h);
     // Box-select outline, in window pixels so zoom does not thicken it.
     SDL_Rect sel;
     if (Core::InputManager::Get().GetSelectionRect(sel)) {
@@ -189,7 +276,15 @@ void Renderer::Render(ECS::Simulation& sim, HAL::Window& window, float alpha) {
 
 void Renderer::Finish(ECS::Simulation& sim, HAL::Window& window) {
     const auto start = std::chrono::steady_clock::now();
-    UIRenderer::DrawCursor(sim, *this, window.GetSDLRenderer());
+    // The Thor's top screen is driven by the pad/stick, so it needs the
+    // software cursor even though Android counts as a touch platform.
+    if (!HAL::TouchMode() || Thor::Dual() || HAL::Touch::SimulatedMouseActive() ||
+        HAL::Touch::MouseAttached()) {
+        // Keep the platform pointer hidden; on Android a mouse event can make
+        // SDL show it again, which reads as a second, blinking cursor.
+        SDL_ShowCursor(SDL_DISABLE);
+        UIRenderer::DrawCursor(sim, *this, window.GetSDLRenderer());
+    }
     window.Present();
     cost.finish = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - start).count();

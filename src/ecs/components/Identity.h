@@ -1,3 +1,5 @@
+#include <string>
+
 #pragma once
 
 namespace ECS::Components {
@@ -10,6 +12,11 @@ namespace ECS::Components {
 // entity back to the dat's tables.
 struct Identity {
     int unit_id = -1;
+};
+
+// A name this one entity shows instead of its dat unit's name (debug units).
+struct DebugName {
+    std::string name;
 };
 
 } // namespace ECS::Components

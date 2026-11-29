@@ -59,10 +59,11 @@ find_package(Freetype REQUIRED)
 
 file(GLOB_RECURSE SOURCES "src/*.cpp")
 file(GLOB_RECURSE HEADERS "src/*.h" "src/*.hpp")
+list(APPEND SOURCES third_party/genieutils/extern/miniz/miniz.c)
 
 add_executable(OpenAoK ${SOURCES} ${HEADERS})
 
-target_include_directories(OpenAoK PRIVATE src)
+target_include_directories(OpenAoK PRIVATE src third_party/genieutils/extern/miniz)
 
 # Vendored single-header libraries (nlohmann/json, stb_image) are SYSTEM
 # includes: they are not ours to keep warning-clean.

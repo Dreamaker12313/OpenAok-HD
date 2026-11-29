@@ -224,6 +224,27 @@ void Kill(entt::registry& registry, Physics::Grid& grid, entt::entity victim) {
 }
 
 void Update(entt::registry& registry, Physics::Grid& /*grid*/, int32_t dt_ms) {
+    // Berserks mend themselves -- half a hit point a second, as in the
+    // original. Fractional healing rides in Health::wound, which damage also
+    // uses below one hit point.
+    auto healers = registry.view<Components::Health, Components::Identity>();
+    for (auto e : healers) {
+        auto& health = healers.get<Components::Health>(e);
+        const auto& identity = healers.get<Components::Identity>(e);
+        if (identity.unit_id != 692 && identity.unit_id != 694) continue;
+        if (health.current_hp <= 0 || health.current_hp >= health.max_hp) {
+            health.wound = Core::Fixed32(0);
+            continue;
+        }
+        health.wound = health.wound -
+            Core::Fixed32(1) / Core::Fixed32(2) * Core::Fixed32(dt_ms) / Core::Fixed32(1000);
+        while (health.wound.value <= -1000 && health.current_hp < health.max_hp) {
+            health.wound = health.wound + Core::Fixed32(1);
+            ++health.current_hp;
+        }
+        if (health.current_hp >= health.max_hp) health.wound = Core::Fixed32(0);
+    }
+
     std::vector<entt::entity> done;
     auto dying = registry.view<Components::Dying>();
     for (auto e : dying) {

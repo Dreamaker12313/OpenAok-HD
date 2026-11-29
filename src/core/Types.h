@@ -57,6 +57,14 @@ enum class TerrainType : uint8_t {
     Stone1,
     Stone2,
     Ice,
+    // The Conquerors' grounds: snow, jungle and the forests that grow on them.
+    Snow,
+    DirtSnow,
+    GrassSnow,
+    Jungle,
+    Bamboo,
+    PineForest,
+    SnowForest,
     COUNT
 };
 

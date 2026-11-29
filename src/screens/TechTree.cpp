@@ -5,6 +5,7 @@
 #include "audio/InterfaceSounds.h"
 #include "core/ConfigManager.h"
 #include "core/Hotkeys.h"
+#include "core/GameSetup.h"
 #include "core/Rules.h"
 #include "core/Strings.h"
 #include "core/Types.h"
@@ -25,6 +26,9 @@ namespace L = TechTreeLayout;
 using Core::Strings::Get;
 
 namespace {
+// The game's registry while the in-game tree is drawn: unit ids in the tree
+// are interface slots whose actual art may be another id (ArtOf).
+const entt::registry* g_draw_registry = nullptr;
 
 // ---------------------------------------------------------------------------
 // The art (interfac.drs), the screen's .sin and its strings.
@@ -54,7 +58,6 @@ constexpr int kPlayerSuffix = 20126;      // " (Player)"
 constexpr int kAllySuffix = 20127;        // " (Ally)"
 constexpr int kResearched = 20128;
 constexpr int kCivDescriptions = 20150;   // one per civ, from 1
-constexpr int kCivNames = 10230;          // the lobby's civ names, from 1
 
 // The fonts, by the game's font ids: 9 Georgia 8 bold,
 // 10 Georgia 9, 11 Georgia 9 bold, 12 Arial Narrow 9, 13 Arial 9.
@@ -64,7 +67,7 @@ constexpr int kFontAge = Text::kGeorgia9B_2;
 constexpr int kFontNode = Text::kArialNarrow9;
 constexpr int kFontLegend = Text::kArial9;
 
-constexpr int kCivCount = 13;
+constexpr int kCivCount = 31;
 
 // The left panel's controls, per screen size.
 struct Panel {
@@ -188,7 +191,7 @@ std::vector<std::string> CivItems(const entt::registry* registry) {
     std::vector<std::string> items;
     const State& s = S();
     for (int civ = 1; civ <= kCivCount; ++civ) {
-        std::string name = Get(kCivNames + civ);
+        std::string name = Get(Core::CivNameId(civ));
         if (registry != nullptr && s.in_game) {
             if (civ == s.player_civ) {
                 name += Get(kPlayerSuffix);
@@ -235,9 +238,10 @@ void ReadPlayer(const entt::registry& registry) {
 // ---------------------------------------------------------------------------
 // Drawing.
 
-void BlitTo(SDL_Renderer* r, uint32_t slp, int frame, int x, int y, int player = -1) {
+void BlitTo(SDL_Renderer* r, uint32_t slp, int frame, int x, int y, int player = -1,
+            uint32_t palette_id = kPalette) {
     auto& graphics = HAL::GraphicCache::Get();
-    const HAL::GraphicAtlas* atlas = graphics.GetInterfaceAtlas(slp, kPalette);
+    const HAL::GraphicAtlas* atlas = graphics.GetInterfaceAtlas(slp, palette_id);
     if (atlas == nullptr || atlas->base == nullptr || frame < 0 ||
         frame >= static_cast<int>(atlas->frames.size())) {
         return;
@@ -289,10 +293,34 @@ void NodeIcon(const L::Node& n, uint32_t& sheet, int& frame) {
         for (const auto& b : t.buildings) if (b.id == n.id) { frame = b.icon; return; }
     } else if (n.kind == L::Kind::Research) {
         sheet = cfg.ResearchIconSlp();
-        for (const auto& q : t.researches) if (q.id == n.id) { frame = q.icon; return; }
+        for (const auto& q : t.researches) if (q.id == n.id) { frame = q.icon; }
+        // Arson's 118 is past the last frame of the old research sheet; the
+        // HD icon sheet carries it.
+        if (n.id == 602) { sheet = cfg.UnitIconSlp(); frame = 118; }
+        if (n.id == 608) { sheet = cfg.UnitIconSlp(); frame = 119; }
+        return;
     } else {
         sheet = cfg.UnitIconSlp();
-        for (const auto& u : t.units) if (u.id == n.id) { frame = u.icon; return; }
+        for (const auto& u : t.units) if (u.id == n.id) { frame = u.icon; break; }
+    }
+    // Expansion unique units and buildings can carry no icon frame in
+    // techtree.json; fall back to the rules table's own icon.
+    {
+        // The unit interface's own icon is the frame the game draws for this
+        // unit; techtree.json has blank placeholders for several of them.
+        const auto* ui = cfg.GetUnitInterface(n.id);
+        if (g_draw_registry != nullptr && n.kind == L::Kind::Unit) {
+            const int art = ECS::Players::ArtOf(*g_draw_registry, Core::LocalPlayer(), n.id);
+            if (const auto* art_ui = cfg.GetUnitInterface(art); art_ui != nullptr) ui = art_ui;
+        }
+        if (ui != nullptr && ui->icon >= 0) {
+            frame = ui->icon;
+        } else {
+            const auto& rules = Core::Rules::Get();
+            if (n.id >= 0 && n.id < static_cast<int>(rules.units.size()) && rules.units[n.id].valid) {
+                if (n.kind == L::Kind::Unit || frame < 0) frame = rules.units[n.id].icon;
+            }
+        }
     }
 }
 
@@ -333,8 +361,11 @@ void DrawNodePic(SDL_Renderer* r, const L::Node& n, int dx, int dy) {
     uint32_t sheet = 0;
     int frame = -1;
     NodeIcon(n, sheet, frame);
-    if (sheet != 0 && frame >= 0) BlitTo(r, sheet, frame, x + 14, y + 3, 1);
-    if (n.status == L::kNotAvailable) BlitTo(r, kTechNode, kNodeHatch, x, y);
+    // The icon sheets carry their own palette; the screen palette only fits
+    // the technode boxes and would paint expansion icons as flat parchment.
+    if (sheet != 0 && frame >= 0) BlitTo(r, sheet, frame, x + 14, y + 3, 1, 0);
+    // Unavailable nodes keep their icon; dimming is enough. The old hatch
+    // covered the icon completely, which read as a missing portrait.
 }
 
 // ---------------------------------------------------------------------------
@@ -639,6 +670,7 @@ Result HandleEvent(const SDL_Event& e, int w, int h) {
 void Draw(SDL_Renderer* r, const entt::registry* registry, int w, int h) {
     State& s = S();
     if (!s.open) return;
+    g_draw_registry = registry;
     if (s.fresh) {
         s.fresh = false;
         if (registry != nullptr) {
@@ -723,7 +755,9 @@ void Draw(SDL_Renderer* r, const entt::registry* registry, int w, int h) {
     DrawPanel(r, kFontLegend, p.legend_x + p.hatch_dx + dx, p.legend_y + 3 * p.legend_step + p.hatch_y + dy,
               Get(kNotAvailable), black);
     DrawPanel(r, kFontPanel, p.label_x + dx, p.label_y + dy, Get(kGameCivilizations), black);
-    DrawPanel(r, kFontPanel, p.text_x + dx, p.text_y + dy, Plain(Get(kCivDescriptions + s.shown_civ - 1)), black);
+    const int description = s.shown_civ <= 18 ? kCivDescriptions + s.shown_civ - 1
+                                               : 120168 + (s.shown_civ - 19);
+    DrawPanel(r, kFontPanel, p.text_x + dx, p.text_y + dy, Plain(Get(description)), black);
     DrawCivList(r, theme, p, dx, dy);
 
     // --- The buttons, last, over everything; they do not scroll.

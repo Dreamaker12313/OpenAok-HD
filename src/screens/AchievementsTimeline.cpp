@@ -1,5 +1,6 @@
 #include "AchievementsTimeline.h"
 
+#include "core/GameSetup.h"
 #include "core/Strings.h"
 #include "ecs/Players.h"
 #include "ecs/Timeline.h"
@@ -612,7 +613,7 @@ void DrawTimeline(SDL_Renderer* r, const Screens::Theme& theme, const ECS::Simul
         SDL_IntersectRect(&name_box, &panel, &clip);
         SDL_RenderSetClipRect(r, &clip);
         Say(r, art, kX + kX + 6, y, Rendering::UIRenderer::PlayerName(registry, p), black);
-        if (player != nullptr) Say(r, art, kX + kX + 6, y + 16, Get(10230 + player->civ), black);
+        if (player != nullptr) Say(r, art, kX + kX + 6, y + 16, Get(Core::CivNameId(player->civ)), black);
         SDL_RenderSetClipRect(r, &panel);
     }
     SDL_RenderSetClipRect(r, nullptr);

@@ -351,8 +351,10 @@ bool Accepts(const entt::registry& registry, entt::entity building, entt::entity
     if (shelter == nullptr || guest == nullptr || shelter->garrison <= 0) return false;
     if (ship) {
         // A transport takes whoever's tasks name its class -- every land unit,
-        // in this dat; no garrison type applies to it.
-        if (!CanGarrisonIn(*guest, shelter->cls)) return false;
+        // in this dat; no garrison type applies to it. Heroes such as Joan of
+        // Arc carry no Garrison task in the dat but must board in their
+        // scenarios.
+        if (!CanGarrisonIn(*guest, shelter->cls) && !guest->hero) return false;
     } else {
         if (!CanGarrisonIn(*guest, kBuildingClass)) return false;
         if ((shelter->garrison_type & KindOf(guest->cls)) == 0) return false;

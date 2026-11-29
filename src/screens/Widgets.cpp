@@ -83,6 +83,37 @@ void BlitBackground(SDL_Renderer* r, const Theme& theme, uint32_t palette_id,
 
 } // namespace
 
+uint32_t OverlayFor(uint32_t background, uint32_t& palette) {
+    uint32_t hd = 0;
+    switch (background) {
+    case 50231: hd = 52000; break;
+    case 50100: hd = 52010; break;
+    case 50232: hd = 52012; break;
+    case 50235: hd = 52014; break;
+    case 50236: hd = 52016; break;
+    case 50237: hd = 52018; break;
+    case 50238: hd = 52020; break;
+    case 50242: hd = 52022; break;
+    case 53101: hd = 52024; break;
+    case 53102: hd = 52026; break;
+    case 53103: hd = 52028; break;
+    case 53104: hd = 52030; break;
+    case 53014: hd = 52032; break;
+    case 50104: hd = 52034; break;
+    case 50145: hd = 52036; break;
+    case 50149: hd = 52038; break;
+    case 50103: hd = 52040; break;
+    case 50189: hd = 52042; break;
+    case 50188: hd = 52044; break;
+    case 50155: hd = 52046; break;
+    case 50161: hd = 52048; break;
+    case 50202: hd = 52050; break;
+    default: break;
+    }
+    if (hd != 0) palette = hd + 1;
+    return hd;
+}
+
 Theme MakeTheme(uint32_t sin_id, int screen_w, int screen_h, bool centred) {
     Theme theme;
     theme.style = LoadStyle(sin_id);
@@ -91,10 +122,10 @@ Theme MakeTheme(uint32_t sin_id, int screen_w, int screen_h, bool centred) {
     auto& graphics = HAL::GraphicCache::Get();
     const auto& palette = graphics.InterfacePalette(theme.style.palette);
     for (int i = 0; i < 6; ++i) theme.bevel[i] = Entry(palette, theme.style.bevel[i]);
-    theme.text = Snap(palette, theme.style.text);
-    theme.text_shadow = Snap(palette, theme.style.text_shadow);
-    theme.focus = Snap(palette, theme.style.focus);
-    theme.focus_shadow = Snap(palette, theme.style.focus_shadow);
+    theme.text = SDL_Color{235, 226, 204, 255};
+    theme.text_shadow = SDL_Color{20, 20, 20, 255};
+    theme.focus = SDL_Color{236, 205, 130, 255};
+    theme.focus_shadow = SDL_Color{20, 20, 20, 255};
     theme.state = Snap(palette, theme.style.state);
     theme.state_shadow = Snap(palette, theme.style.state_shadow);
     // A disabled label's grey.
@@ -117,7 +148,29 @@ SDL_Point BackgroundSize(const Theme& theme) {
     return SDL_Point{atlas->frames[0].rect.w, atlas->frames[0].rect.h};
 }
 
+namespace { bool g_glass_widgets = false; bool g_glass_page = false; }
+
 void DrawBackground(SDL_Renderer* r, const Theme& theme) {
+    if (g_glass_page) {
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(r, 5, 9, 13, 232);
+        const SDL_Rect full{theme.origin.x, theme.origin.y, theme.screen.x, theme.screen.y};
+        SDL_RenderFillRect(r, &full);
+        return;
+    }
+    uint32_t overlay_palette = 0;
+    const uint32_t overlay = OverlayFor(theme.background, overlay_palette);
+    if (overlay != 0) {
+        const HAL::GraphicAtlas* atlas =
+            HAL::GraphicCache::Get().GetInterfaceAtlas(overlay, overlay_palette);
+        if (atlas != nullptr && atlas->base != nullptr && !atlas->frames.empty()) {
+            SDL_RenderSetScale(r, 1.0f, 1.0f);
+            const SDL_Rect dst{0, 0, 1366, 768};
+            SDL_RenderCopy(r, atlas->base, &atlas->frames.front().rect, &dst);
+            SDL_RenderSetScale(r, 1366.0f / 800.0f, 768.0f / 600.0f);
+            return;
+        }
+    }
     if (theme.background == 0) return;
     if (theme.tiled) {
         BlitBackground(r, theme, theme.style.palette, SDL_Rect{0, 0, theme.screen.x, theme.screen.y});
@@ -127,8 +180,9 @@ void DrawBackground(SDL_Renderer* r, const Theme& theme) {
         HAL::GraphicCache::Get().GetInterfaceAtlas(theme.background, theme.style.palette);
     if (atlas == nullptr || atlas->base == nullptr || atlas->frames.empty()) return;
     const HAL::GraphicFrame& frame = atlas->frames[0];
-    const SDL_Rect dst = {theme.origin.x - frame.hotspot_x, theme.origin.y - frame.hotspot_y,
-                          frame.rect.w, frame.rect.h};
+    const int w = theme.screen.x > 0 ? theme.screen.x : frame.rect.w;
+    const int h = theme.screen.y > 0 ? theme.screen.y : frame.rect.h;
+    const SDL_Rect dst = {theme.origin.x, theme.origin.y, w, h};
     SDL_RenderCopy(r, atlas->base, &frame.rect, &dst);
 }
 
@@ -136,7 +190,16 @@ void DrawBackgroundIn(SDL_Renderer* r, const Theme& theme, const SDL_Rect& rect)
     BlitBackground(r, theme, theme.style.palette, rect);
 }
 
+void SetGlassWidgets(bool glass) { g_glass_widgets = glass; }
+void SetGlassPage(bool glass) { g_glass_page = glass; }
+
 void DrawShaded(SDL_Renderer* r, const Theme& theme, const SDL_Rect& rect) {
+    if (g_glass_widgets) {
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(r, 6, 10, 14, 205);
+        SDL_RenderFillRect(r, &rect);
+        return;
+    }
     BlitBackground(r, theme,
                    HAL::GraphicCache::ShadedPalette(theme.style.palette, theme.style.shade_percent),
                    rect);
@@ -309,6 +372,13 @@ void DrawPanelLine(SDL_Renderer* r, int font, int x, int y, std::string_view tex
     switch (ink.style) {
     case 0: Text::Draw(r, font, x, y, text, ink.first); break;
     case 1: Text::DrawShadowed(r, font, x, y, text, ink.second, ink.first); break;
+    case 3: {
+        static const int dx[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
+        static const int dy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
+        for (int i = 0; i < 8; ++i) Text::Draw(r, font, x + dx[i], y + dy[i], text, ink.second);
+        Text::Draw(r, font, x, y, text, ink.first);
+        break;
+    }
     default: Text::DrawShadowed(r, font, x, y, text, ink.first, ink.second); break;
     }
 }
@@ -374,8 +444,9 @@ void DrawArrowButton(SDL_Renderer* r, const Theme& theme, const SDL_Rect& arrow,
 }
 } // namespace
 
-void DrawDropDown(SDL_Renderer* r, const Theme& theme, const DropDown& d, int mx, int my,
+void DrawDropDown(SDL_Renderer* r, const Theme& theme, const DropDown& dconst, int mx, int my,
                   bool held, int screen_h) {
+    DropDown& d = const_cast<DropDown&>(dconst);
     if (d.boxed) {
         DrawShaded(r, theme, d.rect);
         DrawBevel(r, theme, d.rect, held && Hit(d.rect, mx, my));
@@ -426,6 +497,21 @@ void DrawDropDown(SDL_Renderer* r, const Theme& theme, const DropDown& d, int mx
                  theme.text_shadow);
     }
     const SDL_Rect first = DropDownItemRect(d, d.scroll, screen_h);
+    const SDL_Rect last = DropDownItemRect(d, std::min<int>(d.scroll + rows - 1,
+                                                           static_cast<int>(d.items.size()) - 1), screen_h);
+    const int top = first.y;
+    const int bottom = last.y + last.h;
+    const int max_scroll = static_cast<int>(d.items.size()) - rows;
+    if (max_scroll > 0) {
+        const int track = std::max(1, bottom - top);
+        const int thumb_h = std::max(18, track * rows / static_cast<int>(d.items.size()));
+        const int thumb_y = top + (track - thumb_h) * d.scroll / max_scroll;
+        const int sx = first.x + first.w - 9;
+        Line(r, sx, top, 6, track, theme.bevel[3]);
+        Line(r, sx + 1, thumb_y, 4, thumb_h, theme.focus);
+        if (held && mx >= sx - 2 && mx < sx + 8 && my >= top && my < bottom)
+            d.scroll = std::clamp((my - top) * max_scroll / track, 0, max_scroll);
+    }
     DrawBevel(r, theme, SDL_Rect{first.x, first.y, first.w, rows * d.rect.h}, false);
 }
 
@@ -433,12 +519,33 @@ bool ClickDropDown(DropDown& d, int x, int y, int screen_h) {
     if (!d.enabled) return false;
     if (d.open) {
         const int rows = DropDownRows(d, screen_h);
+        if (rows > 0 && static_cast<int>(d.items.size()) > rows) {
+            const SDL_Rect first = DropDownItemRect(d, d.scroll, screen_h);
+            const SDL_Rect last = DropDownItemRect(d, std::min<int>(d.scroll + rows - 1,
+                                                                   static_cast<int>(d.items.size()) - 1), screen_h);
+            const int sx = first.x + first.w - 9;
+            const int top = first.y;
+            const int bottom = last.y + last.h;
+            const int max_scroll = static_cast<int>(d.items.size()) - rows;
+            if (x >= sx - 2 && x < sx + 8 && y >= top && y < bottom && max_scroll > 0) {
+                const int track = std::max(1, bottom - top);
+                d.scroll = std::clamp((y - top) * max_scroll / track, 0, max_scroll);
+                return true;
+            }
+        }
         for (int i = d.scroll; i < d.scroll + rows && i < static_cast<int>(d.items.size()); ++i) {
             if (Hit(DropDownItemRect(d, i, screen_h), x, y)) {
                 d.selected = i;
                 d.open = false;
                 return true;
             }
+        }
+        if (rows > 0) {
+            const SDL_Rect first = DropDownItemRect(d, d.scroll, screen_h);
+            const SDL_Rect last = DropDownItemRect(d, std::min<int>(d.scroll + rows - 1,
+                                                                   static_cast<int>(d.items.size()) - 1), screen_h);
+            const SDL_Rect all{first.x, first.y, first.w, last.y + last.h - first.y};
+            if (Hit(all, x, y)) { d.open = false; return true; }
         }
         d.open = false;
         return Hit(d.rect, x, y);
@@ -459,6 +566,11 @@ void DrawCheckBox(SDL_Renderer* r, const Theme& theme, const CheckBox& c, int mx
     (void)mx;
     (void)my;
     (void)held;
+    if (g_glass_widgets) {
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(r, 5, 9, 13, 210);
+        SDL_RenderFillRect(r, &c.box);
+    }
     if (!c.enabled) {
         DrawEtched(r, theme, c.box);
     } else {
@@ -553,8 +665,17 @@ void DrawListBox(SDL_Renderer* r, const Theme& theme, const ListBox& l, int mx, 
     }
     if (!bar) return;
     // The scroll arrows: the button art's own.
+    const int sx = l.rect.x + l.rect.w - 12;
+    const int top = l.rect.y + 22;
+    const int bottom = l.rect.y + l.rect.h - 22;
     DrawButtonArt(r, theme, Art::kUp, l.rect.x + l.rect.w - 22, l.rect.y + 2);
     DrawButtonArt(r, theme, Art::kDown, l.rect.x + l.rect.w - 22, l.rect.y + l.rect.h - 22);
+    const int track = std::max(1, bottom - top);
+    const int thumb_h = std::max(16, track * rows / static_cast<int>(l.items.size()));
+    const int max_scroll = static_cast<int>(l.items.size()) - rows;
+    const int thumb_y = top + (max_scroll > 0 ? track * l.scroll / max_scroll : 0);
+    Line(r, sx - 1, top, 7, track, theme.bevel[3]);
+    Line(r, sx, thumb_y, 5, thumb_h, theme.focus);
 }
 
 bool ClickListBox(ListBox& l, int x, int y) {
@@ -562,8 +683,17 @@ bool ClickListBox(ListBox& l, int x, int y) {
     const int rows = ListBoxRows(l);
     const bool bar = static_cast<int>(l.items.size()) > rows;
     if (bar && x >= l.rect.x + l.rect.w - 24) {
-        if (y < l.rect.y + l.rect.h / 2) l.scroll = std::max(0, l.scroll - 1);
-        else l.scroll = std::min(static_cast<int>(l.items.size()) - rows, l.scroll + 1);
+        const int top = l.rect.y + 22;
+        const int bottom = l.rect.y + l.rect.h - 22;
+        if (y >= top && y < bottom) {
+            const int max_scroll = static_cast<int>(l.items.size()) - rows;
+            const int track = std::max(1, bottom - top - 16);
+            l.scroll = std::clamp((y - top) * max_scroll / track, 0, max_scroll);
+        } else if (y < l.rect.y + l.rect.h / 2) {
+            l.scroll = std::max(0, l.scroll - 1);
+        } else {
+            l.scroll = std::min(static_cast<int>(l.items.size()) - rows, l.scroll + 1);
+        }
         return true;
     }
     const int line_h = Text::Height(l.font) + 2;

@@ -13,6 +13,7 @@ are not, and keep their own licenses.
 | genieutils, used only by the data tools | `third_party/genieutils` | LGPL-3.0 (`third_party/genieutils/COPYING`, with the GPL-3.0 it extends in `LICENSES/GPL-3.0.txt`) |
 | miniz, pcrio, zstr (bundled with genieutils) | `third_party/genieutils/extern` | Unlicense; see `pcrio/COPYING`; MIT |
 | SDL 2 Java glue, Android build | `android/app/src/main/java/org/libsdl` | zlib |
+| Noto Serif CJK SC subset, the Chinese interface font | `tools/data/fonts/NotoSerifCJKsc-Subset.ttf` | SIL Open Font License 1.1 (`LICENSES/OFL-1.1.txt`) |
 | SDL 2 and FreeType, fetched by `android/fetch_deps.sh` | `android/deps` (not in the repository) | zlib; FreeType License |
 | SDL 2 (its `SDL2.dll`, beside the game), FreeType, and win-iconv for the data tools' dat dumper, fetched by `windows/build.sh` | `windows/build` (not in the repository) | zlib; FreeType License; public domain |
 | Linked into the Switch build from devkitPro's packages (not in the repository): libnx; SDL 2's Switch port; Mesa and libdrm_nouveau; FreeType; HarfBuzz; libpng; bzip2; zlib | `build-switch/OpenAoK.nro` | ISC; zlib; MIT; FreeType License; MIT; libpng License; bzip2 License; zlib |

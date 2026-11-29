@@ -59,6 +59,7 @@ uint64_t Of(const entt::registry& registry) {
     // The cheats left on: none, until one is typed.
     const auto* toggles = registry.ctx().find<Cheats::Toggles>();
     mix(toggles != nullptr ? toggles->aegis : 0u);
+    mix(toggles != nullptr ? toggles->production : 0u);
     mix(toggles != nullptr ? toggles->nature : 0u);
     return hash;
 }

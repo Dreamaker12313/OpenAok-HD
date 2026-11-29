@@ -1,4 +1,13 @@
 #include "TerrainRenderer.h"
+
+#include "rhi/Rhi.h"
+#include "WaterGlint.h"
+#include "hal/stb/stb_image.h"
+#include "hal/Window.h"
+
+#include <cstdlib>
+#include <unistd.h>
+#include <fstream>
 #include "Ground.h"
 #include "Renderer.h"
 #include "core/IsometricMath.h"
@@ -11,6 +20,25 @@
 #include <vector>
 
 namespace Rendering {
+
+namespace {
+SDL_Texture* g_water_glint = nullptr;
+SDL_Texture* WaterGlintTexture(SDL_Renderer* renderer) {
+    if (g_water_glint != nullptr) return g_water_glint;
+    int w = 0, h = 0, channels = 0;
+    unsigned char* pixels = stbi_load_from_memory(kWaterGlintPng, static_cast<int>(kWaterGlintPngSize),
+                                                  &w, &h, &channels, 4);
+    if (pixels == nullptr) return nullptr;
+    g_water_glint = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ABGR8888,
+                                      SDL_TEXTUREACCESS_STATIC, w, h);
+    if (g_water_glint != nullptr) {
+        SDL_SetTextureBlendMode(g_water_glint, SDL_BLENDMODE_BLEND);
+        SDL_UpdateTexture(g_water_glint, nullptr, pixels, w * 4);
+    }
+    stbi_image_free(pixels);
+    return g_water_glint;
+}
+} // namespace
 
 // Which ground draws over which where they meet: the dat's blend priority.
 static int GetTerrainPriority(Core::TerrainType t) {
@@ -266,6 +294,19 @@ int TerrainRenderer::PatternCell(int x, int y, int frame_count) {
     return column * period + row;
 }
 
+namespace {
+bool IsWater(Core::TerrainType type) {
+    return type == Core::TerrainType::DeepWater ||
+           type == Core::TerrainType::MediumWater ||
+           type == Core::TerrainType::ShallowWater;
+}
+int WaterWave() {
+    // The HD water sets are a 10 by 10 pattern; scrolling the pattern is the
+    // water's motion, at about six cells a second.
+    return static_cast<int>((SDL_GetTicks() / 150u) % 10u);
+}
+} // namespace
+
 TerrainRenderer::TerrainTile TerrainRenderer::GetTerrainTile(Core::TerrainType type, int x, int y) {
     TerrainTile tile;
     const auto& info = Core::ConfigManager::Get().GetTerrainArt(type);
@@ -275,11 +316,14 @@ TerrainRenderer::TerrainTile TerrainRenderer::GetTerrainTile(Core::TerrainType t
         HAL::GraphicCache::Get().GetTerrainAtlas(info.slp_id);
     if (!atlas || !atlas->base) return tile;
 
-    const int frame = PatternCell(x, y, info.frame_count);
+    const int frame = PatternCell(IsWater(type) ? x + WaterWave() : x,
+                                  IsWater(type) ? y + WaterWave() : y,
+                                  info.frame_count);
     if (frame >= static_cast<int>(atlas->frames.size())) return tile;
 
     tile.atlas = atlas->base;
     tile.src = atlas->frames[frame].rect;
+    tile.frame = frame;
     return tile;
 }
 
@@ -478,6 +522,52 @@ static void Compose(SDL_Renderer* sdl_r, const Physics::Grid& grid, int cx, int 
                 SDL_RenderCopyF(sdl_r, l.art.atlas, &l.art.src, &dest);
             }
             DrawBlends(sdl_r, l.first_blend, l.blend_count, dest);
+            // Deep water gets a soft depth tint, strongest well away from
+            // the shore. It is part of the baked tile, so it costs nothing
+            // per frame.
+            if (TerrainAt(grid, x, y) == Core::TerrainType::DeepWater) {
+                int deep_neighbours = 0;
+                for (int ny = -1; ny <= 1; ++ny) {
+                    for (int nx = -1; nx <= 1; ++nx) {
+                        if (nx == 0 && ny == 0) continue;
+                        if (x + nx < 0 || y + ny < 0 ||
+                            x + nx >= grid.GetWidth() || y + ny >= grid.GetHeight()) {
+                            continue;
+                        }
+                        if (TerrainAt(grid, x + nx, y + ny) == Core::TerrainType::DeepWater) {
+                            ++deep_neighbours;
+                        }
+                    }
+                }
+                const Uint8 alpha = deep_neighbours >= 8 ? 26 :
+                                    deep_neighbours >= 7 ? 18 :
+                                    deep_neighbours >= 6 ? 10 : 0;
+                if (alpha > 0) {
+                    const float hw = Core::IsometricMath::TILE_WIDTH / 2.0f;
+                    const float hh = Core::IsometricMath::TILE_HEIGHT / 2.0f;
+                    const SDL_Color colour{12, 45, 92, alpha};
+                    const SDL_Vertex v[4] = {
+                        {{ox, oy}, colour, {0, 0}},
+                        {{ox + hw, oy + hh}, colour, {0, 0}},
+                        {{ox, oy + static_cast<float>(th)}, colour, {0, 0}},
+                        {{ox - hw, oy + hh}, colour, {0, 0}},
+                    };
+                    const int idx[6] = {0, 1, 2, 2, 1, 3};
+                    SDL_SetRenderDrawBlendMode(sdl_r, SDL_BLENDMODE_BLEND);
+                    SDL_RenderGeometry(sdl_r, nullptr, v, 4, idx, 6);
+                }
+            }
+            // Official bright pixels, extracted once into their own atlas,
+            // blink over the same water frame.
+            if (TerrainAt(grid, x, y) == Core::TerrainType::DeepWater && l.art.frame >= 0) {
+                if (SDL_Texture* glint = WaterGlintTexture(sdl_r)) {
+                    const SDL_Rect src{(l.art.frame % 10) * 97, (l.art.frame / 10) * 49, 97, 49};
+                    const int pulse = 22 + (WaterWave() % 5) * 22;
+                    SDL_SetTextureAlphaMod(glint, static_cast<Uint8>(pulse));
+                    SDL_RenderCopyF(sdl_r, glint, &src, &dest);
+                    SDL_SetTextureAlphaMod(glint, 255);
+                }
+            }
             continue;
         }
 
@@ -711,6 +801,50 @@ void TerrainRenderer::DrawTerrain(ECS::Simulation& sim, Renderer& renderer, SDL_
     // back: rendering stays downstream of the simulation.
     // The same for the ground players remember out of sight, which changes as
     // they look again (ecs/Fog).
+    // Water is a scrolling pattern, not a frame sequence: when its phase
+    // changes the water chunks are baked again.
+    static int water_phase = -1;
+    const int now_phase = WaterWave();
+    int screen_w = 0, screen_h = 0;
+    SDL_GetRendererOutputSize(sdl_r, &screen_w, &screen_h);
+    if (water_phase != now_phase) {
+        water_phase = now_phase;
+        std::vector<uint64_t> stale;
+        stale.reserve(chunks.size());
+        for (const auto& entry : chunks) {
+            const TerrainChunk& chunk = entry.second;
+            // Only water actually being looked at is rebaked; the rest keeps
+            // its old pattern until it scrolls into view.
+            if (chunk.screen_bounds.x - renderer.camera_x + chunk.screen_bounds.w < -64.0f ||
+                chunk.screen_bounds.x - renderer.camera_x > static_cast<float>(screen_w) + 64.0f ||
+                chunk.screen_bounds.y - renderer.camera_y + chunk.screen_bounds.h < -64.0f ||
+                chunk.screen_bounds.y - renderer.camera_y > static_cast<float>(screen_h) + 64.0f) {
+                continue;
+            }
+            bool water = false;
+            const int CS = CHUNK_SIZE;
+            for (int y = 0; y < CS && !water; ++y) {
+                for (int x = 0; x < CS; ++x) {
+                    const int gx = chunk.grid_x * CS + x;
+                    const int gy = chunk.grid_y * CS + y;
+                    if (gx < grid.GetWidth() && gy < grid.GetHeight() &&
+                        IsWater(grid.GetTile(gx, gy).terrain)) {
+                        water = true;
+                        break;
+                    }
+                }
+            }
+            if (water) stale.push_back(entry.first);
+        }
+        for (uint64_t key : stale) {
+            auto it = chunks.find(key);
+            if (it != chunks.end()) {
+                if (it->second.texture) SDL_DestroyTexture(it->second.texture);
+                chunks.erase(it);
+            }
+        }
+    }
+
     auto restale = [](const std::vector<Physics::TerrainChange>& log, uint32_t revision, uint32_t& seen) {
         if (revision == seen) return;
         const bool fell_behind = log.empty() || log.front().revision > seen + 1;
@@ -835,6 +969,8 @@ void TerrainRenderer::DrawTerrain(ECS::Simulation& sim, Renderer& renderer, SDL_
     static std::vector<std::pair<int, int>> ahead;
     ahead.clear();
     size_t in_view = 0;
+    // Bake first, entirely through SDL: a chunk texture is a render target,
+    // and switching to raw GL in the middle of a bake would split the state.
     for (const Spot& spot : spots) {
         auto it = chunks.find(ChunkKey(spot.cx, spot.cy, half));
         if (it == chunks.end()) {
@@ -848,16 +984,82 @@ void TerrainRenderer::DrawTerrain(ECS::Simulation& sim, Renderer& renderer, SDL_
         if (it == chunks.end()) continue;
         it->second.last_used = g_frame;
         ++in_view;
-        if (!spot.seen) continue;
+    }
 
+    static RHI::Device rhi;
+    static bool rhi_tried = false;
+    HAL::Window* main_window = HAL::MainWindow();
+    SDL_Window* gl_window = main_window != nullptr ? main_window->GetSDLWindow()
+                                                   : SDL_GL_GetCurrentWindow();
+    if (!rhi_tried) {
+        rhi_tried = true;
+        if (std::getenv("OPENAOK_RHI") != nullptr ||
+            access("/sdcard/Download/OpenAoK-rhi.flag", F_OK) == 0) {
+            rhi.Init(gl_window);
+        }
+    }
+    const bool use_rhi = rhi.Ready() && gl_window != nullptr;
+    static bool logged_rhi = false;
+    if (!logged_rhi) {
+        logged_rhi = true;
+        std::ofstream log("/dev/null", std::ios::app);
+        if (log) log << "RHI terrain use=" << use_rhi
+                     << " window=" << (gl_window != nullptr)
+                     << " ctx=" << (SDL_GL_GetCurrentContext() != nullptr) << "\n";
+    }
+    int window_w = 0, window_h = 0;
+    if (gl_window != nullptr) SDL_GetWindowSize(gl_window, &window_w, &window_h);
+    if (use_rhi) rhi.Begin(window_w, window_h);
+    bool rhi_failed = false;
+    int drawn_chunks = 0;
+    float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
+    for (const Spot& spot : spots) {
+        if (!spot.seen) continue;
+        auto it = chunks.find(ChunkKey(spot.cx, spot.cy, half));
+        if (it == chunks.end()) it = chunks.find(ChunkKey(spot.cx, spot.cy, !half));
+        if (it == chunks.end()) continue;
         // Each tile's diamond is centred on its world position, the
         // convention every other part of the engine uses for a tile. The
         // chunk was baked with tile (x, y)'s image box starting at its world
         // point, so the whole chunk moves up half a tile to centre it.
         const float sx = it->second.screen_bounds.x - renderer.camera_x;
         const float sy = it->second.screen_bounds.y - renderer.camera_y - centre_up;
-        SDL_FRect dest = {sx, sy, it->second.screen_bounds.w, it->second.screen_bounds.h};
-        SDL_RenderCopyF(sdl_r, it->second.texture, nullptr, &dest);
+        const SDL_FRect dest = {sx, sy, it->second.screen_bounds.w, it->second.screen_bounds.h};
+        ++drawn_chunks;
+        min_x = std::min(min_x, dest.x); min_y = std::min(min_y, dest.y);
+        max_x = std::max(max_x, dest.x + dest.w); max_y = std::max(max_y, dest.y + dest.h);
+        if (use_rhi && !rhi_failed) {
+            if (!rhi.Draw(it->second.texture, dest)) rhi_failed = true;
+        } else if (!use_rhi) {
+            SDL_RenderCopyF(sdl_r, it->second.texture, nullptr, &dest);
+        }
+    }
+    if (use_rhi) {
+        rhi.End();
+        static uint64_t range_frame = 0;
+        ++range_frame;
+        if (range_frame == 1 || range_frame % 120 == 0) {
+            std::ofstream log("/dev/null", std::ios::app);
+            if (log) log << "RHI chunks=" << drawn_chunks << " x=" << min_x << ".." << max_x
+                         << " y=" << min_y << ".." << max_y
+                         << " cam=" << renderer.camera_x << "," << renderer.camera_y
+                         << " zoom=" << renderer.camera_zoom << " frame=" << range_frame << "\n";
+        }
+        if (rhi_failed) {
+            std::ofstream log("/dev/null", std::ios::app);
+            if (log) log << "RHI terrain failed; SDL fallback\n";
+            for (const Spot& spot : spots) {
+                if (!spot.seen) continue;
+                auto it = chunks.find(ChunkKey(spot.cx, spot.cy, half));
+                if (it == chunks.end()) it = chunks.find(ChunkKey(spot.cx, spot.cy, !half));
+                if (it == chunks.end()) continue;
+                const float sx = it->second.screen_bounds.x - renderer.camera_x;
+                const float sy = it->second.screen_bounds.y - renderer.camera_y - centre_up;
+                const SDL_FRect dest = {sx, sy, it->second.screen_bounds.w,
+                                        it->second.screen_bounds.h};
+                SDL_RenderCopyF(sdl_r, it->second.texture, nullptr, &dest);
+            }
+        }
     }
     for (const auto& [cx, cy] : ahead) {
         if (spent >= bake_budget) break;

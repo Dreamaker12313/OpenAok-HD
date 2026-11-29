@@ -38,6 +38,7 @@ enum class Param : uint8_t {
     DifficultyParameter,
     VictoryCondition,
     EventType,
+    TypeOp,             // UserPatch's c: (the next argument is a constant)
     None,
 };
 
@@ -71,6 +72,8 @@ enum class Fact : uint16_t {
     StoneAmount, StrategicNumber, TauntDetected, TimerTriggered, TownUnderAttack, UnitAvailable,
     UnitCount, UnitCountTotal, UnitTypeCount, UnitTypeCountTotal, VictoryCondition,
     WallCompletedPercentage, WallInvisiblePercentage, WarboatCount, WoodAmount,
+    UpPendingObjects,   // UserPatch, which HD's scripts use
+    HoldRelics, HoldKohRuin, UpCompareGoal, UpRemainingBoarAmount,
     COUNT
 };
 
@@ -88,6 +91,7 @@ enum class Action : uint16_t {
     Research, Resign, SellCommodity, SetDifficultyParameter, SetDoctrine, SetEscrowPercentage,
     SetGoal, SetSharedGoal, SetSignal, SetStance, SetStrategicNumber, Spy, Taunt,
     TauntUsingRange, Train, TributeToPlayer,
+    UpJumpRule, UpGetThreatData, UpRetaskGatherers, UpRequestHunters,
     COUNT
 };
 
@@ -180,7 +184,8 @@ enum class SN : uint16_t {
     PercentAttackSoldiers, PercentAttackBoats, DoNotScaleForDifficultyLevel, GroupFormDistance,
     IgnoreAttackGroupUnderAttack, GatherDefenseUnits, MaximumWoodDropDistance,
     MaximumFoodDropDistance, MaximumHuntDropDistance, MaximumFishBoatDropDistance,
-    MaximumGoldDropDistance, MaximumStoneDropDistance,
+    MaximumGoldDropDistance, MaximumStoneDropDistance, GarrisonRams,
+    MinimumNumberHunters, EnableBoarHunting, TargetPlayerNumber,
     COUNT
 };
 constexpr int kStrategicNumbers = static_cast<int>(SN::COUNT);
@@ -251,7 +256,7 @@ bool Compare(int lhs, RelOp op, int rhs);
 
 // The <map-type> words, in order; the symbol each defines is the word
 // upper-cased with "-MAP" after it (ARABIA-MAP).
-constexpr int kMapTypes = 16;
+constexpr int kMapTypes = 36;
 std::string_view MapTypeName(int index);
 
 // The <civ> symbols each player's own conditional loading sees: BRITON-CIV ...

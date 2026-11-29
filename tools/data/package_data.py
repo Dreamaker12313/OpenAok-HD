@@ -7,10 +7,8 @@ music, campaigns and bonus scenario under original_game_1999/, Arial under
 fonts/, an empty build/ to run in, version.txt (the data's version, which the
 game checks against its own) and manifest.txt (every file's CRC-32, size and
 path, which the game checks on its first start).
-
-A player who plays without sound or movies can leave them out (`SOUND`,
-`MOVIES`); the game plays on without them.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -27,13 +25,6 @@ import prepare_data  # noqa: E402
 ASSETS = ['extracted_data', 'original', 'sprites/terrain/blendmasks.png']
 CD = ['SYSTEM/FONTS', 'GOODIES', 'GAME/AVI', 'GAME/SOUND', 'GAME/CAMPAIGN']
 
-# What may be left out, by its path in the folder: everything heard (the sound
-# effects, the taunts, the scenarios' and campaigns' narration, the music),
-# and the movies.
-SOUND = ['assets/original/Data/sounds.drs', 'assets/original/Sound', 'assets/original/Taunt',
-         'original_game_1999/GAME/SOUND']
-MOVIES = ['original_game_1999/GAME/AVI']
-
 # Arial, which the CD does not carry: the computer's own, or Liberation Sans,
 # which has Arial's metrics.
 ARIAL = [
@@ -49,18 +40,32 @@ ARIAL = [
      '/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf'),
 ]
 
+# A CJK face for the Chinese data: the font the interface draws with when the
+# DLL's own Windows faces (宋体, 楷体_GB2312, ...) are not there. Regenerate it
+# with tools/data/make_cjk_font.py; OPENAOK_FONT names another.
+CJK_FONT = os.path.join(ROOT, 'tools', 'data', 'fonts', 'NotoSerifCJKsc-Subset.ttf')
+
+
+def has_cjk_strings():
+    """Whether the prepared text is Chinese, which wants the CJK face."""
+    try:
+        with open(os.path.join(ROOT, 'assets', 'extracted_data', 'strings.json'),
+                  encoding='utf-8') as fh:
+            return any(any('\u2e80' <= ch <= '\u9fff' for ch in text)
+                       for text in json.load(fh).values())
+    except (OSError, ValueError):
+        return False
+
 
 class Packer:
     """Copies files into a folder, leaving alone those already there and
-    unchanged, and keeps the list of what it wrote for the manifest.
-    `leave_out` names paths in the folder not to copy (`SOUND`, `MOVIES`)."""
+    unchanged, and keeps the list of what it wrote for the manifest."""
 
-    def __init__(self, leave_out=()):
+    def __init__(self):
         self.copied = 0
         self.kept = 0
         self.size = 0
         self.written = []   # (destination, source) of every file
-        self.leave_out = list(leave_out)
 
     def copy(self, src, dst):
         """One file, unless an identical one is there. FAT keeps a file's time
@@ -78,9 +83,7 @@ class Packer:
         os.utime(dst, (info.st_atime, info.st_mtime))
         self.copied += 1
 
-    def copy_tree(self, src, dst, game):
-        if self.left_out(dst, game):
-            return
+    def copy_tree(self, src, dst):
         if os.path.isfile(src):
             self.copy(src, dst)
             return
@@ -89,33 +92,29 @@ class Packer:
                 if name == '.DS_Store' or name.startswith('._'):
                     continue
                 path = os.path.join(folder, name)
-                target = os.path.join(dst, os.path.relpath(path, src))
-                if not self.left_out(target, game):
-                    self.copy(path, target)
-
-    def left_out(self, dst, game):
-        """Whether `dst` lies in something left out of `game`."""
-        rel = os.path.relpath(dst, game).replace(os.sep, '/')
-        return any(rel == item or rel.startswith(item + '/') for item in self.leave_out)
+                self.copy(path, os.path.join(dst, os.path.relpath(path, src)))
 
     def lay_out(self, game):
-        """The game's data into `game`, with version.txt and manifest.txt.
-        What is left out is removed from `game` if an earlier run put it
-        there."""
-        for item in self.leave_out:
-            path = os.path.join(game, item)
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-            elif os.path.isfile(path):
-                os.remove(path)
+        """The game's data into `game`, with version.txt and manifest.txt."""
         for item in ASSETS:
-            self.copy_tree(os.path.join(ROOT, 'assets', item), os.path.join(game, 'assets', item), game)
+            self.copy_tree(os.path.join(ROOT, 'assets', item), os.path.join(game, 'assets', item))
         for item in CD:
             src = os.path.join(ROOT, 'original_game_1999', item)
             if os.path.exists(src):
-                self.copy_tree(src, os.path.join(game, 'original_game_1999', item), game)
+                self.copy_tree(src, os.path.join(game, 'original_game_1999', item))
         arial = next((pair for pair in ARIAL if all(os.path.exists(p) for p in pair)), None)
-        if arial is not None:
+        cjk = os.environ.get('OPENAOK_FONT')
+        if not cjk and os.path.exists(CJK_FONT) and has_cjk_strings():
+            cjk = CJK_FONT
+        if cjk is not None and os.path.exists(cjk):
+            self.copy(cjk, os.path.join(game, 'fonts', 'Arial.ttf'))
+            bold = os.environ.get('OPENAOK_FONT_BOLD')
+            if bold and os.path.exists(bold):
+                self.copy(bold, os.path.join(game, 'fonts', 'Arial Bold.ttf'))
+            else:
+                # No bold face: Text.cpp overstrikes the regular one, as GDI did.
+                print('note: no bold CJK face; bold text is drawn from the regular one.')
+        elif arial is not None:
             self.copy(arial[0], os.path.join(game, 'fonts', 'Arial.ttf'))
             self.copy(arial[1], os.path.join(game, 'fonts', 'Arial Bold.ttf'))
         else:
@@ -145,19 +144,6 @@ class Packer:
             folder, self.copied, self.kept, self.size // (1024 * 1024))
 
 
-def add_leave_out(parser):
-    """The command line's --no-sound and --no-movies."""
-    parser.add_argument('--no-sound', action='store_true',
-                        help='leave out the sound effects, narration and music (about 120 MB): the game plays silent')
-    parser.add_argument('--no-movies', action='store_true',
-                        help='leave out the movies (about 47 MB)')
-
-
-def leave_out(args):
-    """What the command line's --no-sound and --no-movies leave out."""
-    return (SOUND if args.no_sound else []) + (MOVIES if args.no_movies else [])
-
-
 def checksum(path):
     crc = 0
     with open(path, 'rb') as f:
@@ -166,9 +152,10 @@ def checksum(path):
     return crc & 0xffffffff
 
 
-def prepare():
-    """Prepares the game's data from original_game_1999/, as build.sh does."""
-    if subprocess.call([sys.executable, os.path.join(HERE, 'prepare_data.py')]) != 0:
+def prepare(extra=()):
+    """Prepares the game's data from original_game_1999/, as build.sh does
+    (`extra`: prepare_data.py's options, such as --hd)."""
+    if subprocess.call([sys.executable, os.path.join(HERE, 'prepare_data.py')] + list(extra)) != 0:
         sys.exit(1)
 
 

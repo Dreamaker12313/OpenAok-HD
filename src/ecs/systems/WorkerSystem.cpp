@@ -176,11 +176,22 @@ Approach ApproachGround(entt::registry& registry, const Physics::Grid& grid,
                         const ECS::Buildings::Bounds& ground, Core::Fixed32 range,
                         bool crew = true) {
     const Core::Fixed32 radius = Navigation::RadiusOf(registry, self);
+    bool small_prey = false;
+    if (const auto* target_id = registry.try_get<Components::Identity>(target_entity)) {
+        if (const Core::Rules::UnitRules* target_rules = Core::Rules::Unit(target_id->unit_id);
+            target_rules != nullptr && target_rules->cls == 58) {
+            small_prey = true;
+        }
+    }
     const ECS::Buildings::Bounds reach{ground.min_x - radius, ground.min_y - radius,
                                        ground.max_x + radius, ground.max_y + radius};
     const Core::Fixed32 gap = reach.DistanceFrom(transform.position);
     const bool within = gap <= range + kArriveSlack;
-    const Core::Fixed32 spacing = (radius + radius) * kCrewSpacing;
+    Core::Fixed32 spacing = (radius + radius) * kCrewSpacing;
+    // Sheep and goats are small enough that a full body-width ring only fits
+    // four gatherers. The retail game lets eight crowd round one; halve the
+    // ring spacing for these small animals.
+    if (small_prey) spacing = spacing / Core::Fixed32(2);
 
     // What the rest of the crew on this same job has taken: where those already
     // at work stand, where those still walking are headed (a destination is
@@ -212,7 +223,9 @@ Approach ApproachGround(entt::registry& registry, const Physics::Grid& grid,
     if (crew) EachMate(registry, self, target, mate_at);
     const bool crew_there = !taken.empty();
     // Within reach and not standing over a crew mate at work: at work here.
-    if (within && !crowded) return Approach::Arrived;
+    // Small prey (sheep/goats) allow the first eight to work from wherever
+    // they reached it, even if their bodies overlap; the ninth waits.
+    if (within && (small_prey ? taken.size() < 8 : !crowded)) return Approach::Arrived;
 
     const auto* route = registry.try_get<Components::Path>(self);
     if (route && route->current_waypoint_index < route->waypoints.size()) {
@@ -700,6 +713,7 @@ void WorkerSystem::Update(entt::registry& registry, Physics::Grid& grid, int32_t
         // order, the building finishing -- without going through this system,
         // so the flag is cleared here. Only the states that actually do a job
         // keep it; walking to one or carrying a load home does not.
+        const bool just_started = !worker.working;
         const bool on_a_job = worker.state == Core::UnitState::Building ||
                               worker.state == Core::UnitState::Gathering ||
                               worker.state == Core::UnitState::Repairing;
@@ -1102,6 +1116,8 @@ void WorkerSystem::Update(entt::registry& registry, Physics::Grid& grid, int32_t
                     if (const entt::entity job = WorkAt(registry, entity, OwnerOf(registry, entity), done);
                         job != entt::null) {
                         stop_building();
+                        worker.return_resource = entt::null;
+                        worker.return_job = Components::VillagerJob::None;
                         worker.carry_type = registry.get<Components::Resource>(job).type;
                         TakeUp(registry, worker, job);
                         worker.state = Core::UnitState::Moving;
@@ -1112,6 +1128,21 @@ void WorkerSystem::Update(entt::registry& registry, Physics::Grid& grid, int32_t
                                       registry.all_of<Components::Resource>(done);
                     const entt::entity next = farm ? entt::null : NextSite(registry, entity, done);
                     if (next == entt::null) {
+                        // The Conquerors: back to the gathering the building
+                        // interrupted, if it is still there.
+                        if (registry.valid(worker.return_resource) &&
+                            registry.all_of<Components::Resource>(worker.return_resource)) {
+                            const entt::entity back = worker.return_resource;
+                            worker.return_resource = entt::null;
+                            worker.return_job = Components::VillagerJob::None;
+                            stop_building();
+                            TakeUp(registry, worker, back);
+                            worker.state = Core::UnitState::Moving;
+                            registry.remove<Components::Path>(entity);
+                            return;
+                        }
+                        worker.return_resource = entt::null;
+                        worker.return_job = Components::VillagerJob::None;
                         stop_building();
                         return;
                     }
@@ -1179,6 +1210,10 @@ void WorkerSystem::Update(entt::registry& registry, Physics::Grid& grid, int32_t
                 case Approach::Arrived:
                     worker.build_attempts = 0;
                     worker.working = true;
+                    // A route that stopped short of its last waypoint still
+                    // counts as walking to the animation system; once at the
+                    // site the builder must swing, not march in place.
+                    registry.remove<Components::Path>(entity);
                     break;
                 }
                 if (!worker.working) break;
@@ -1204,11 +1239,13 @@ void WorkerSystem::Update(entt::registry& registry, Physics::Grid& grid, int32_t
 
                 // Face the building, so a ring of builders all swing inward
                 // rather than keeping whatever direction they walked in on.
-                if (auto* look = registry.try_get<Components::Sprite>(entity)) {
-                    const Core::Fixed32 fx = site.position.x - transform.position.x;
-                    const Core::Fixed32 fy = site.position.y - transform.position.y;
-                    if (fx.value != 0 || fy.value != 0) {
-                        look->heading = Core::FixedMath::WorldVectorToHeading(fx, fy);
+                if (just_started) {
+                    if (auto* look = registry.try_get<Components::Sprite>(entity)) {
+                        const Core::Fixed32 fx = site.position.x - transform.position.x;
+                        const Core::Fixed32 fy = site.position.y - transform.position.y;
+                        if (fx.value != 0 || fy.value != 0) {
+                            look->heading = Core::FixedMath::WorldVectorToHeading(fx, fy);
+                        }
                     }
                 }
 
@@ -1307,6 +1344,10 @@ void WorkerSystem::Update(entt::registry& registry, Physics::Grid& grid, int32_t
                 case Approach::Arrived:
                     worker.build_attempts = 0;
                     worker.working = true;
+                    // A route that stopped short of its last waypoint still
+                    // counts as walking to the animation system; once at the
+                    // site the builder must swing, not march in place.
+                    registry.remove<Components::Path>(entity);
                     break;
                 }
                 if (!worker.working) break;

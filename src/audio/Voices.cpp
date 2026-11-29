@@ -10,6 +10,7 @@
 #include "ecs/components/Owner.h"
 #include "ecs/components/Selectable.h"
 #include "hal/Audio.h"
+#include <SDL2/SDL.h>
 
 namespace Audio::Voices {
 
@@ -27,10 +28,10 @@ int CivOf(const entt::registry& registry, Core::PlayerId player) {
     return seat != nullptr ? seat->civ : -1;
 }
 
-// Speaks a dat sound, unless the last line is still being spoken.
+// Speaks a dat sound. Every click restarts it, so repeated orders answer
+// again instead of being swallowed while the previous line is still playing.
 void Say(int sound_id, int civ) {
     if (sound_id < 0) return;
-    if (g_last_voice >= 0 && HAL::Audio::Playing(g_last_voice)) return;
     const int file = SoundTable::Pick(sound_id, civ);
     if (file >= 0 && HAL::Audio::Play(file, 1.0f, 0.0f)) g_last_voice = file;
 }
@@ -43,6 +44,8 @@ const Core::Rules::UnitRules* RulesOf(const entt::registry& registry, Core::Play
 } // namespace
 
 void Selected(const entt::registry& registry, Core::PlayerId listener) {
+    static entt::entity last_entity = entt::null;
+    static Uint32 last_ms = 0;
     auto view = registry.view<ECS::Components::Selectable, ECS::Components::Identity>();
     for (auto entity : view) {
         if (!view.get<ECS::Components::Selectable>(entity).is_selected) continue;
@@ -50,7 +53,17 @@ void Selected(const entt::registry& registry, Core::PlayerId listener) {
         if (owner != listener && owner != Core::PLAYER_GAIA) continue;
         const auto* rules = RulesOf(registry, owner, ECS::Villagers::DisplayUnit(registry, entity));
         if (rules == nullptr) continue;
-        Say(rules->sounds.select, CivOf(registry, owner));
+        int sound = rules->sounds.select;
+        if (sound < 0 && registry.all_of<ECS::Components::Building>(entity)) {
+            // Building rows often have no select clip; the train voice still
+            // gives the player the same audible acknowledgement.
+            sound = rules->sounds.train;
+        }
+        const Uint32 now = SDL_GetTicks();
+        if (entity == last_entity && now - last_ms < 900) return;
+        last_entity = entity;
+        last_ms = now;
+        Say(sound, CivOf(registry, owner));
         return;
     }
 }
@@ -58,6 +71,14 @@ void Selected(const entt::registry& registry, Core::PlayerId listener) {
 void Acknowledge(const entt::registry& registry, entt::entity unit, Order order,
                  entt::entity target, Core::PlayerId listener) {
     if (!registry.valid(unit) || OwnerOf(registry, unit) != listener) return;
+    // One acknowledgement per unit at a time: a horse re-ordered repeatedly
+    // must not neigh over itself.
+    static entt::entity last_unit = entt::null;
+    static Uint32 last_ms = 0;
+    const Uint32 now = SDL_GetTicks();
+    if (unit == last_unit && now - last_ms < 700) return;
+    last_unit = unit;
+    last_ms = now;
     const int civ = CivOf(registry, listener);
     const auto* identity = registry.try_get<ECS::Components::Identity>(unit);
     if (identity == nullptr) return;

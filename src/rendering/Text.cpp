@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <unordered_map>
 #include <vector>
@@ -47,6 +50,17 @@ constexpr FaceFile kFaceFiles[] = {
     {"Poor Richard", "POORICH.TTF", nullptr, nullptr, nullptr},
     {"Viner Hand ITC", "VINERITC.TTF", nullptr, nullptr, nullptr},
 };
+
+// The families the table has files for. A DLL that names another one -- the
+// Chinese releases name Windows faces such as 宋体 and 楷体_GB2312 -- is drawn
+// with Arial, which the Android package carries as a CJK face.
+bool KnownFamily(const std::string& family) {
+    if (family == "Arial") return true;
+    for (const FaceFile& file : kFaceFiles) {
+        if (family == file.family) return true;
+    }
+    return false;
+}
 
 // Arial was a Windows system font, so it is looked for where systems keep it:
 // macOS's own, the Microsoft core fonts on Linux, and Liberation Sans -- drawn
@@ -90,6 +104,7 @@ struct Face {
     FT_Face face = nullptr;
     bool embolden = false;       // bold asked for, and the file has none
     int pixels = 0;
+    int supersample = 1;
     int ascent = 0;
     int descent = 0;
     // What GDI reports for the face at this size (tmAscent, tmDescent): the
@@ -121,9 +136,29 @@ State& S() {
     return state;
 }
 
-std::string FindFile(const std::string& family, bool bold, bool italic, bool& embolden) {
+std::string g_game_font_override;
+
+std::string FindFile(const std::string& family, int points, bool bold, bool italic, bool& embolden) {
+    if (!g_game_font_override.empty()) return g_game_font_override;
     embolden = false;
     if (family == "Arial") {
+        const char* role = points >= 14 ? "../fonts/SourceHanSerif.ttc"
+                          : (points <= 9 && !bold) ? "../fonts/LXGWWenKai.ttf"
+                          : bold ? "../fonts/SarasaFixedSC-Bold.ttf"
+                                 : "../fonts/SarasaFixedSC-Regular.ttf";
+        if (FILE* f = std::fopen(role, "rb")) { std::fclose(f); return role; }
+        // The data package carries the UI fonts. A first install whose package
+        // predates them still needs text: Android always has a CJK face.
+        static const char* const kSystemCjk[] = {
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSansCJK-Bold.ttc",
+            "/system/fonts/NotoSansSC-Regular.otf",
+            "/system/fonts/DroidSansFallbackFull.ttf",
+            "/system/fonts/DroidSansFallback.ttf",
+        };
+        for (const char* path : kSystemCjk) {
+            if (FILE* f = std::fopen(path, "rb")) { std::fclose(f); return path; }
+        }
         for (const char* path : bold ? kArialBold : kArialRegular) {
             if (FILE* f = std::fopen(path, "rb")) { std::fclose(f); return path; }
         }
@@ -154,15 +189,36 @@ std::string FindFile(const std::string& family, bool bold, bool italic, bool& em
 
 bool OpenFace(Face& face) {
     bool embolden = false;
-    const std::string path = FindFile(face.family, face.bold, face.italic, embolden);
-    if (path.empty() || FT_New_Face(S().library, path.c_str(), 0, &face.face) != 0) {
+    const std::string path = FindFile(face.family, face.points, face.bold, face.italic, embolden);
+    if (!g_game_font_override.empty()) embolden = face.bold;
+    bool opened = !path.empty() && FT_New_Face(S().library, path.c_str(), 0, &face.face) == 0;
+    if (!opened) {
+        // A data package can carry a zero-byte or damaged copy. Android's own
+        // CJK face is always a valid last resort.
+        static const char* const kFallback[] = {
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSansCJK-Bold.ttc",
+            "/system/fonts/NotoSansSC-Regular.otf",
+            "/system/fonts/DroidSansFallbackFull.ttf",
+            "/system/fonts/DroidSansFallback.ttf",
+        };
+        for (const char* fallback : kFallback) {
+            if (FT_New_Face(S().library, fallback, 0, &face.face) == 0) {
+                opened = true;
+                break;
+            }
+        }
+    }
+    if (!opened) {
         std::cerr << "[Text] No face for " << face.family << " " << face.points << std::endl;
         face.face = nullptr;
         return false;
     }
     face.embolden = embolden;
     face.pixels = std::max(1, (PixelsForPoints(face.points) * face.percent + 50) / 100);
-    FT_Set_Pixel_Sizes(face.face, 0, static_cast<FT_UInt>(face.pixels));
+    face.supersample = face.pixels >= 12 ? 2 : 1;
+    FT_Set_Pixel_Sizes(face.face, 0,
+                       static_cast<FT_UInt>(face.pixels * face.supersample));
     // GDI's cell comes from the font's Windows metrics, rounded at this size.
     const auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face.face, FT_SFNT_OS2));
     const int units = face.face->units_per_EM > 0 ? face.face->units_per_EM : 2048;
@@ -213,17 +269,20 @@ Glyph Render(Face& face, uint32_t codepoint) {
     Glyph glyph;
     glyph.ready = true;
     if (face.face == nullptr) return glyph;
-    if (FT_Load_Char(face.face, codepoint,
-                     FT_LOAD_RENDER | FT_LOAD_TARGET_MONO | FT_LOAD_MONOCHROME) != 0) {
+    // Grayscale antialiasing at every size: the old 1-bit path made the
+    // menu text look coarse when the 800x600 UI was scaled to HD.
+    const FT_Int32 load = FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL | FT_LOAD_FORCE_AUTOHINT;
+    if (FT_Load_Char(face.face, codepoint, load) != 0) {
         return glyph;
     }
     const FT_GlyphSlot slot = face.face->glyph;
     const FT_Bitmap& bitmap = slot->bitmap;
-    glyph.advance = static_cast<int>((slot->advance.x + 32) >> 6);
-    glyph.left = slot->bitmap_left;
-    glyph.top = slot->bitmap_top;
-    const int extra = face.embolden ? 1 : 0;
-    glyph.advance += extra;
+    const int ss = std::max(1, face.supersample);
+    glyph.advance = ((static_cast<int>((slot->advance.x + 32) >> 6)) + ss / 2) / ss;
+    glyph.left = (slot->bitmap_left + ss / 2) / ss;
+    glyph.top = (slot->bitmap_top + ss / 2) / ss;
+    const int extra = face.embolden ? ss : 0;
+    glyph.advance += face.embolden ? 1 : 0;
     const int w = static_cast<int>(bitmap.width) + extra;
     const int h = static_cast<int>(bitmap.rows);
     if (w <= extra || h <= 0) return glyph;
@@ -239,9 +298,16 @@ Glyph Render(Face& face, uint32_t codepoint) {
     for (int y = 0; y < h; ++y) {
         const uint8_t* row = bitmap.buffer + y * bitmap.pitch;
         for (int x = 0; x < static_cast<int>(bitmap.width); ++x) {
-            if (!(row[x >> 3] & (0x80 >> (x & 7)))) continue;
-            pixels[static_cast<size_t>(y) * w + x] = 0xFFFFFFFFu;
-            if (extra) pixels[static_cast<size_t>(y) * w + x + 1] = 0xFFFFFFFFu;
+            uint8_t a = 0;
+            if (bitmap.pixel_mode == FT_PIXEL_MODE_GRAY) {
+                a = row[x];
+            } else if (row[x >> 3] & (0x80 >> (x & 7))) {
+                a = 255;
+            }
+            if (a == 0) continue;
+            const uint32_t pixel = (static_cast<uint32_t>(a) << 24) | 0x00FFFFFFu;
+            pixels[static_cast<size_t>(y) * w + x] = pixel;
+            if (extra) pixels[static_cast<size_t>(y) * w + x + 1] = pixel;
         }
     }
     glyph.rect = {s.shelf_x, s.shelf_y, w, h};
@@ -310,7 +376,45 @@ int Derived(int font, bool bold, bool italic, int percent) {
 
 } // namespace
 
+void SetGameFont(const std::string& path) { g_game_font_override = path; }
+void Reload() {
+    if (S().renderer != nullptr) Init(S().renderer, S().font_dir);
+}
+
+// Android ships one CJK face inside the APK. A data package made before the
+// fonts existed would otherwise leave every label blank, so unpack it beside
+// the game's data on first start.
+static void EnsureBundledFont() {
+    if (FILE* f = std::fopen("../fonts/Arial.ttf", "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fclose(f);
+        if (size > 0) return;
+    }
+    SDL_RWops* rw = SDL_RWFromFile("fonts/Arial.ttf", "rb");
+    if (rw == nullptr) return;
+    const Sint64 size = SDL_RWsize(rw);
+    if (size <= 0) {
+        SDL_RWclose(rw);
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories("../fonts", ec);
+    std::ofstream out("../fonts/Arial.ttf", std::ios::binary);
+    std::vector<char> buffer(1 << 20);
+    Sint64 left = size;
+    while (out && left > 0) {
+        const size_t ask = static_cast<size_t>(std::min<Sint64>(left, buffer.size()));
+        const size_t got = SDL_RWread(rw, buffer.data(), 1, ask);
+        if (got == 0) break;
+        out.write(buffer.data(), static_cast<std::streamsize>(got));
+        left -= static_cast<Sint64>(got);
+    }
+    SDL_RWclose(rw);
+}
+
 bool Init(SDL_Renderer* renderer, const std::string& font_dir) {
+    EnsureBundledFont();
     State& s = S();
     if (s.library == nullptr && FT_Init_FreeType(&s.library) != 0) {
         std::cerr << "[Text] FreeType failed to start" << std::endl;
@@ -323,6 +427,7 @@ bool Init(SDL_Renderer* renderer, const std::string& font_dir) {
                                     SDL_TEXTUREACCESS_STATIC, s.atlas_w, s.atlas_h);
         if (s.atlas == nullptr) return false;
         SDL_SetTextureBlendMode(s.atlas, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(s.atlas, SDL_ScaleModeLinear);
         std::vector<uint32_t> clear(static_cast<size_t>(s.atlas_w) * s.atlas_h, 0);
         SDL_UpdateTexture(s.atlas, nullptr, clear.data(), s.atlas_w * 4);
     }
@@ -333,6 +438,7 @@ bool Init(SDL_Renderer* renderer, const std::string& font_dir) {
         const int base = kTableFirstString + i * kStringsPerFont;
         Face& face = s.faces[i];
         face.family = Core::Strings::Get(base);
+        if (!face.family.empty() && !KnownFamily(face.family)) face.family = "Arial";
         face.points = std::atoi(Core::Strings::Get(base + 1).c_str());
         const std::string& style = Core::Strings::Get(base + 2);
         face.bold = style.find('B') != std::string::npos;
@@ -403,8 +509,9 @@ void AddGlyphs(Face& face, int x, int y, std::string_view text, SDL_Color colour
         if (glyph.rect.w > 0) {
             const float x0 = static_cast<float>(pen + glyph.left);
             const float y0 = static_cast<float>(baseline - glyph.top);
-            const float x1 = x0 + static_cast<float>(glyph.rect.w);
-            const float y1 = y0 + static_cast<float>(glyph.rect.h);
+            const float inv = 1.0f / static_cast<float>(std::max(1, face.supersample));
+            const float x1 = x0 + static_cast<float>(glyph.rect.w) * inv;
+            const float y1 = y0 + static_cast<float>(glyph.rect.h) * inv;
             const float u0 = static_cast<float>(glyph.rect.x) / aw;
             const float v0 = static_cast<float>(glyph.rect.y) / ah;
             const float u1 = static_cast<float>(glyph.rect.x + glyph.rect.w) / aw;
@@ -497,7 +604,8 @@ void Wrap(int font, std::string_view text, int width, std::vector<std::string_vi
         if (cursor == stop) lines.push_back(text.substr(cursor, 0));
         while (cursor < stop) {
             // The longest run of whole words that fits; a word too long for
-            // the width on its own gets a line to itself.
+            // the width on its own is broken between its characters, which is
+            // what a line of Chinese -- no spaces to break at -- needs.
             size_t line_end = cursor;
             size_t scan = cursor;
             while (scan < stop) {
@@ -509,6 +617,19 @@ void Wrap(int font, std::string_view text, int width, std::vector<std::string_vi
                 }
                 line_end = word_end;
                 scan = word_end + 1;
+            }
+            if (line_end > cursor && Width(font, text.substr(cursor, line_end - cursor)) > width) {
+                size_t fit = cursor;
+                while (fit < line_end) {
+                    size_t next = fit;
+                    Next(text, next);
+                    if (fit > cursor &&
+                        Width(font, text.substr(cursor, next - cursor)) > width) {
+                        break;
+                    }
+                    fit = next;
+                }
+                if (fit > cursor) line_end = fit;
             }
             lines.push_back(text.substr(cursor, line_end - cursor));
             cursor = line_end;

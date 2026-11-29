@@ -15,6 +15,7 @@
 #include "ecs/components/Worker.h"
 #include "core/ConfigManager.h"
 #include "core/Media.h"
+#include "hal/GraphicCache.h"
 #include "ecs/VillagerJobs.h"
 #include <string>
 
@@ -51,6 +52,7 @@ void AnimationSystem::ResolvePieces(entt::registry& registry, entt::entity entit
     registry.emplace_or_replace<Components::SpritePieces>(entity, pieces);
 }
 
+
 void AnimationSystem::LoadSet(Components::Animation& anim,
                               const std::string& unit_name) {
     static const char* kFields[] = {
@@ -69,6 +71,14 @@ void AnimationSystem::LoadSet(Components::Animation& anim,
         anim.angles[a] = std::max(1, gfx.angle_count);
         anim.frame_ms[a] = cfg.GetFrameMs(gfx.graphic_id, 80);
     }
+    // The build-work strips VMBLD_TN/VFBLD_TN store five angles, not the
+    // eight the dat claims: 75 frames of 15. Reading eight gives wrong
+    // directions and runs past the strip.
+    const int work = static_cast<int>(Components::AnimState::Work);
+    if (anim.graphic[work] == 1598 || anim.graphic[work] == 1951) {
+        anim.angles[work] = 5;
+    }
+
 }
 
 void AnimationSystem::LoadSlot(Components::Animation& anim, Components::AnimState state, int graphic) {
@@ -124,7 +134,17 @@ void AnimationSystem::Update(entt::registry& registry, int32_t dt_ms) {
             // The attack graphic plays for each swing and only then; between
             // swings, waiting on the reload, a unit stands.
             if (combat_pool.contains(entity)) {
-                if (combat_pool.get(entity).swing_ms > 0 && available(Components::AnimState::Attack)) {
+                const auto& combat = combat_pool.get(entity);
+                // A swing's animation may still have frames left when the unit
+                // is ordered away; walking wins, or the unit glides while
+                // swinging at nothing.
+                const bool walking = path_pool.contains(entity) &&
+                    path_pool.get(entity).sent &&
+                    path_pool.get(entity).current_waypoint_index <
+                        path_pool.get(entity).waypoints.size();
+                if (combat.swing_ms > 0 && !walking &&
+                    combat.state != Components::CombatState::Chasing &&
+                    available(Components::AnimState::Attack)) {
                     wanted = Components::AnimState::Attack;
                 }
             }
@@ -169,8 +189,21 @@ void AnimationSystem::Update(entt::registry& registry, int32_t dt_ms) {
                         Felling::Standing(registry, worker->target_resource) &&
                         available(Components::AnimState::Attack)) {
                         wanted = Components::AnimState::Attack;
-                    } else if (worker->working && available(Components::AnimState::Work)) {
-                        wanted = Components::AnimState::Work;
+                    } else {
+                        const bool at_site = worker->state == Core::UnitState::Building ||
+                                             worker->state == Core::UnitState::Repairing;
+                        const bool walking_now = path_pool.contains(entity) &&
+                            path_pool.get(entity).current_waypoint_index <
+                                path_pool.get(entity).waypoints.size();
+                        if ((worker->working || (at_site && !walking_now))) {
+                            if (available(Components::AnimState::Work)) {
+                                wanted = Components::AnimState::Work;
+                            } else if (available(Components::AnimState::Attack)) {
+                                // Some civ art has no separate work cycle; the
+                                // hammer stroke lives in the attack graphic.
+                                wanted = Components::AnimState::Attack;
+                            }
+                        }
                     }
                 }
             }
@@ -206,13 +239,22 @@ void AnimationSystem::Update(entt::registry& registry, int32_t dt_ms) {
         sprite.animation_timer = 0;
         const auto sequence = Core::ConfigManager::Get().GetSequence(anim.graphic[idx]);
         sprite.replay_ms = sequence.replay_ms;
+        // SCOUT_FN's data asks for a three-second rest after each ten-frame
+        // idle fidget. On a standing scout that reads as a frozen sprite;
+        // let the idle cycle run continuously instead.
+        if (anim.shown == Components::AnimState::Idle && anim.graphic[idx] == 1972) {
+            sprite.replay_ms = 0;
+        }
         sprite.once = (sequence.flags & Core::ConfigManager::kSequenceOnce) != 0;
         // A randomized sequence starts after a rest of its own length, so a
         // crowd standing about does not all move at once.
         sprite.replay_left = 0;
-        if ((sequence.flags & Core::ConfigManager::kSequenceRandomized) != 0 && sequence.replay_ms > 0) {
+        if ((sequence.flags & Core::ConfigManager::kSequenceRandomized) != 0 &&
+            sequence.replay_ms > 0 && anim.graphic[idx] != 1972) {
             sprite.replay_left = static_cast<int>(
                 (entt::to_integral(entity) * 2654435761u) % static_cast<uint32_t>(sequence.replay_ms));
+        } else {
+            sprite.replay_left = 0;
         }
         // A different graphic has a different companion shadow.
         sprite.shadow_resolved = false;

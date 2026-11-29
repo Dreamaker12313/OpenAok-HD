@@ -227,10 +227,10 @@ def extract_palette():
         fh.write(blob[offset:offset + size])
 
 
-def run_extractors():
+def run_extractors(commands=None):
     os.makedirs(os.path.join(ASSETS, 'extracted_data'), exist_ok=True)
     os.makedirs(os.path.join(ASSETS, 'sprites', 'terrain'), exist_ok=True)
-    for command in EXTRACTORS:
+    for command in (EXTRACTORS if commands is None else commands):
         print('  %s' % command[0])
         result = subprocess.run([sys.executable, os.path.join(HERE, command[0])] + command[1:],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8',
@@ -240,10 +240,61 @@ def run_extractors():
             fail('%s failed' % command[0])
 
 
+def prepare_hd(folder):
+    """Age of Empires II HD (Steam): its files laid out as the CD's.
+
+    Two layouts are understood: the later one, whose archives' members live
+    loose under `resources/_common/`, and the 2013 release's, which keeps the
+    original DRS archives under `Data/` (the Chinese retail copies are of that
+    release, with the strings in `Bin/<language>/language*.dll`).
+    """
+    common = os.path.join(folder, 'resources', '_common')
+    legacy = (os.path.exists(os.path.join(folder, 'Data', 'graphics.drs'))
+              and not os.path.isdir(os.path.join(common, 'drs')))
+    if legacy:
+        dat = os.path.join(folder, 'Data', 'empires2_x1_p1.dat')
+        if not os.path.exists(dat):
+            dat = os.path.join(folder, 'Data', 'empires2_x1.dat')
+        strings = None
+        converter = 'convert_hd2013.py'
+        required = (dat, os.path.join(folder, 'Bin'), os.path.join(folder, 'Sound', 'stream'))
+    else:
+        dat = os.path.join(common, 'dat', 'empires2_x1_p1.dat')
+        strings = os.path.join(folder, 'resources', 'en', 'strings', 'key-value',
+                               'key-value-strings-utf8.txt')
+        converter = 'convert_hd.py'
+        required = (dat, strings, os.path.join(common, 'drs', 'graphics'))
+    missing = [path for path in required if not os.path.exists(path)]
+    if missing:
+        fail('%s not found: give the Age2HD folder' % missing[0])
+    os.environ['AOE_DAT_PATH'] = dat
+    os.environ['AOE_DAT_GV'] = 'TC'   # HD's dat is in The Conquerors' format
+    print('Preparing the game data from %s ...' % folder)
+    shutil.rmtree(ORIGINAL, ignore_errors=True)
+    result = subprocess.run([sys.executable, os.path.join(HERE, converter), folder])
+    if result.returncode != 0:
+        fail('%s failed' % converter)
+    extract_palette()
+    commands = []
+    for command in EXTRACTORS:
+        if command[0] == 'extract_language.py':
+            # The 2013 converter has already merged the DLLs into strings.json.
+            if legacy:
+                continue
+            command = command + [strings]
+        commands.append(command)
+    run_extractors(commands)
+    print('Game data ready.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--force', action='store_true', help='prepare again even if done')
+    parser.add_argument('--hd', metavar='AGE2HD', help='prepare from Age of Empires II HD instead')
     args = parser.parse_args()
+    if args.hd:
+        prepare_hd(args.hd)
+        return
 
     check_cd()
     if prepared() and not args.force:

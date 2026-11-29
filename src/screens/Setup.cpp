@@ -58,7 +58,7 @@ struct PlayerRow {
 struct Setup {
     Theme theme;
     Theme dialog;   // maindlg2, for the lobby's messages
-    int kind = 0;   // 0 Random Map, 1 Regicide, 2 Death Match
+    int kind = 0;   // Random Map, Regicide, Death Match, Wonder Race, King of the Hill, Defend the Wonder
     PlayerRow you;
     PlayerRow computers[kMaxComputers];
     DropDown difficulty, others, map, size, resources, population, reveal, age, victory;
@@ -81,6 +81,7 @@ struct Setup {
     Button ip;
     Notice notice;
     bool notice_ends = false;        // the message ends the lobby
+    bool swallow_up = false;         // an open list consumed the press
 };
 
 Setup& State() {
@@ -113,9 +114,9 @@ constexpr int kColourX = 367;
 constexpr int kTeamX = 456;
 constexpr int kBoxW = 30;
 constexpr int kRowH = 20;
-constexpr int kYouY = 87;
-constexpr int kComputerY = 160;
-constexpr int kComputerPitch = 24;
+constexpr int kYouY = 84;
+constexpr int kComputerY = 132;
+constexpr int kComputerPitch = 34;
 
 // The lobby's own places: the rows one under another from the top, the
 // name's drop-down left of the name, the ping between it and the
@@ -160,11 +161,41 @@ constexpr int kYes = 4003, kNo = 4004;
 constexpr const auto& kScripts = Core::kMapScripts;
 constexpr int kScriptCount = Core::kMapScriptCount;
 constexpr int kMapNames = 10875;
+// LANGUAGE.DLL's map names, in kMapScripts' order. The Conquerors' are not
+// contiguous: 10896 is a game mode, and Nomad sits at 10901.
+constexpr int kMapNameIds[] = {
+    10875, 10876, 10877, 10878, 10879, 10880, 10881, 10882, 10883, 10884,
+    10885, 10886, 10887, 10888, 10889,
+    10891, 10892, 10893, 10894, 10895, 10897, 10898, 10901,
+    10914, 10915, 10916, 10917, 10918, 10919, 10920, 10921, 10922, 10923, 10924, 10925,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+static_assert(sizeof(kMapNameIds) / sizeof(kMapNameIds[0]) == kScriptCount,
+              "one map name for every map script");
+
+// Clear Chinese names for the HD expansions and the official scripts that
+// ship beside the data. The DLL's own Chinese for a few of these is literal
+// machine translation (Acropolis as "city of a hundred continents", Steppe as
+// "wasabi"), so use one consistent set for the whole tail of the list.
+std::string MapLabel(int i) {
+    static const char* kTail[] = {
+        "卫城", "布达佩斯", "天然井", "湖城", "黄金坑", "藏身处",
+        "山丘堡垒", "伦巴第", "干草原", "峡谷", "超级随机", "汉堡包",
+        "绿色阿拉伯", "绿色阿拉伯（新手）", "绿色阿拉伯（平原）",
+        "运河 v2", "无常 v2", "澳洲野狗 v2", "墓地 v2", "大都会 v2",
+        "护城河 v2", "天堂岛 v2", "朝圣者 v2", "草原 v2", "四季 v2",
+        "舍伍德森林 v2", "舍伍德英雄 v2", "沉船 v2", "团队冰川 v2", "未知之地 v2",
+    };
+    if (i >= 24 && i < 24 + static_cast<int>(std::size(kTail))) return kTail[i - 24];
+    return kMapNameIds[i] > 0 ? Get(kMapNameIds[i]) : kScripts[i];
+}
+// The dat's civilisations: the 13 of The Age of Kings and the 5 of The
+// Conquerors. Experimental: the rules behind them are still the 1999 game's.
+constexpr int kCivCount = 31;
 
 std::vector<std::string> CivNames() {
     std::vector<std::string> names;
     names.push_back(Get(10230));            // Random
-    for (int civ = 1; civ <= 13; ++civ) names.push_back(Get(10230 + civ));
+    for (int civ = 1; civ <= kCivCount; ++civ) names.push_back(Get(Core::CivNameId(civ)));
     return names;
 }
 
@@ -201,9 +232,12 @@ void ResetSettings(Setup& s) {
     setting(s.difficulty, 0, {Get(11216), Get(11217), Get(11218), Get(11219), Get(11220)}, 3);
     setting(s.others, 1, Numbers(1, kMaxComputers), 0);
     // In a network game the rows say who plays: the second row is the game.
-    setting(s.game_type, 1, {Get(9653), Get(9753), Get(9751)}, s.kind);
+    setting(s.game_type, 1, {Get(9653), Get(9753), Get(9751), Get(9761), Get(9762), Get(9763)}, s.kind);
     std::vector<std::string> maps;
-    for (int id = kMapNames; id <= kMapNames + kScriptCount; ++id) maps.push_back(Get(id));
+    for (int i = 0; i < kScriptCount; ++i) {
+        maps.push_back(MapLabel(i));
+    }
+    maps.push_back(Get(10890));   // Random
     setting(s.map, 2, maps, 0);
     std::vector<std::string> sizes;
     for (int id = 10611; id <= 10616; ++id) sizes.push_back(Get(id));
@@ -224,7 +258,7 @@ void ResetSettings(Setup& s) {
     s.team_together = CheckBox{SDL_Rect{613, 373, 24, 26}, true};
     s.lock_teams = CheckBox{SDL_Rect{740, 373, 24, 26}, true};
     s.all_techs = CheckBox{SDL_Rect{613, 401, 24, 26}, false};
-    s.record = CheckBox{SDL_Rect{740, 401, 24, 26}, false};
+    s.record = CheckBox{SDL_Rect{740, 401, 24, 26}, true};
     s.cheats = CheckBox{SDL_Rect{613, 429, 24, 26}, false};
 }
 
@@ -262,8 +296,16 @@ Core::GameSetup Settings(const Setup& s) {
     game.victory = kVictories[std::clamp(s.victory.selected, 0, 3)];
     if (game.victory == Core::VictoryKind::TimeLimit) game.victory_time = kTimes[std::clamp(s.time.selected, 0, 6)];
     if (game.victory == Core::VictoryKind::Score) game.victory_score = kScores[std::clamp(s.score.selected, 0, 10)];
-    game.regicide = s.kind == 1;
+    game.regicide = s.kind == 1 || s.kind == 8;
     game.death_match = s.kind == 2;
+    game.wonder_race = s.kind == 3;
+    game.king_of_the_hill = s.kind == 4;
+    game.defend_wonder = s.kind == 5;
+    game.relic_victory = s.kind == 6;
+    game.treaty = s.kind == 7;
+    game.sudden_death = s.kind == 9;
+    game.supreme_king = s.kind == 8;
+    if (s.kind == 6 || s.kind == 7) game.victory = Core::VictoryKind::Standard;
     game.difficulty = s.difficulty.selected;
     game.lock_teams = s.lock_teams.checked;
     game.all_techs = s.all_techs.checked;
@@ -290,7 +332,7 @@ Core::GameSetup BuildGame(const Setup& s) {
         return static_cast<int>((roll >> 8) % static_cast<uint32_t>(n));
     };
     if (game.map_script.empty()) game.map_script = kScripts[pick(kScriptCount)];
-    auto civ_of = [&](const DropDown& d) { return d.selected == 0 ? 1 + pick(13) : d.selected; };
+    auto civ_of = [&](const DropDown& d) { return d.selected == 0 ? 1 + pick(kCivCount) : d.selected; };
     auto team_of = [&](const DropDown& d) { return static_cast<Core::TeamId>(d.selected); };
     for (int seat = 1; seat < Core::kMaxPlayers; ++seat) game.players[seat] = Core::PlayerSetup{};
     game.players[1] = Core::PlayerSetup{true, civ_of(s.you.civ), team_of(s.you.team), false,
@@ -338,7 +380,8 @@ void ShowTable(Setup& s) {
     // What the host has set, on its own inset; the others read it as lines.
     if (Hosting()) return;
     const Core::GameSetup& game = s.net->setup;
-    s.kind = game.death_match ? 2 : game.regicide ? 1 : 0;
+    s.kind = game.defend_wonder ? 5 : game.king_of_the_hill ? 4
+           : game.wonder_race ? 3 : game.death_match ? 2 : game.regicide ? 1 : 0;
 }
 
 void OpenNoticeOf(Setup& s, std::string text, bool ends) {
@@ -361,9 +404,11 @@ void PublishRow(Setup& s, int r) {
 std::vector<std::string> SummaryLines(const Setup& s) {
     const Core::GameSetup& game = s.net->setup;
     auto yes = [](bool b) { return Get(b ? kYes : kNo); };
-    static const int kTypes[3] = {9653, 9753, 9751};
+    static const int kTypes[6] = {9653, 9753, 9751, 9761, 9762, 9763};
     std::vector<std::string> lines;
-    lines.push_back(Get(kTypes[game.death_match ? 2 : game.regicide ? 1 : 0]));
+    const int kind = game.defend_wonder ? 5 : game.king_of_the_hill ? 4
+                   : game.wonder_race ? 3 : game.death_match ? 2 : game.regicide ? 1 : 0;
+    lines.push_back(Get(kTypes[kind]));
     int size = 0;
     for (int i = 0; i < 6; ++i) {
         if (Core::kMapSizes[i].tiles == game.map_size) size = i;
@@ -373,7 +418,10 @@ std::vector<std::string> SummaryLines(const Setup& s) {
     for (int i = 0; i < kScriptCount; ++i) {
         if (game.map_script == kScripts[i]) map = i;
     }
-    lines.push_back(Format(9654, Get(kMapNames + map)));
+    const std::string map_label = map < kScriptCount
+                                      ? MapLabel(map)
+                                      : Get(10890);
+    lines.push_back(Format(9654, map_label));
     static constexpr int kVictoryNames[] = {4332, 4321, 4329, 4330, 4331};
     const std::string victory = Get(kVictoryNames[std::min<size_t>(static_cast<size_t>(game.victory), 4)]);
     // "Victory: Score (8000)", "Victory: Time Limit (1100)": the score, or
@@ -460,6 +508,14 @@ void DrawLobby(SDL_Renderer* r, const Pointer& p) {
     ShowTable(s);
     const Theme& theme = s.theme;
     DrawBackground(r, theme);
+    // Same full-page parchment as the random-map setup: the lobby's table,
+    // chat and settings span the whole 800x600 cell, so a narrow centred
+    // sheet leaves text on the dark wood.
+    SDL_SetRenderDrawColor(r, 205, 181, 140, 255);
+    const SDL_Rect sheet{0, 0, 800, 600};
+    SDL_RenderFillRect(r, &sheet);
+    SDL_SetRenderDrawColor(r, 150, 121, 78, 255);
+    SDL_RenderDrawRect(r, &sheet);
     const SDL_Color ink = {0, 0, 0, 255};
     const Net::Table& table = Table();
 
@@ -706,25 +762,40 @@ void DrawSingle(SDL_Renderer* r, const Pointer& p) {
     Setup& s = State();
     const Theme& theme = s.theme;
     DrawBackground(r, theme);
+    // The setup page's art is a narrow centred sheet, but the controls span
+    // the full 800x600 cell. Give this page a full parchment ground so no
+    // label or drop-down sits on the dark wood outside it.
+    SDL_SetRenderDrawColor(r, 205, 181, 140, 255);
+    const SDL_Rect sheet{0, 0, 800, 600};
+    SDL_RenderFillRect(r, &sheet);
+    SDL_SetRenderDrawColor(r, 150, 121, 78, 255);
+    SDL_RenderDrawRect(r, &sheet);
     const SDL_Color ink = {0, 0, 0, 255};
 
     // The title, and the column heads in black letter.
     static const int kTitles[3] = {9653, 9753, 9751};
-    DrawText(r, Text::kBlackletter21B, 400, 6, Get(kTitles[s.kind]), ink, ink, Align::Centre,
-             false);
+    static const char* kModeTitles[] = {
+        nullptr, nullptr, nullptr, "奇迹竞赛", "占山为王", "保卫奇迹",
+        "抢夺圣物", "禁止快攻", "至尊王", "突然死亡"};
+    const int mode = std::clamp(s.kind, 0, 9);
+    const std::string title = (kModeTitles[mode] != nullptr) ? kModeTitles[mode]
+                                                             : Get(kTitles[mode]);
+    DrawText(r, Text::kBlackletter21B, 400, 6, title, ink, ink, Align::Centre, false);
     DrawText(r, Text::kBlackletter14, kNameX - 2, 54, Get(9680), ink, ink, Align::Left, false);
     DrawText(r, Text::kBlackletter14, kCivX, 54, Get(9681), ink, ink, Align::Left, false);
     DrawText(r, Text::kBlackletter14, kColourX, 54, Get(9646), ink, ink, Align::Left, false);
     DrawText(r, Text::kBlackletter14, kTeamX - 12, 54, Get(9647), ink, ink, Align::Left, false);
-    DrawText(r, Text::kBlackletter14, kNameX - 2, 127, Get(13541), ink, ink, Align::Left, false);
+    DrawText(r, Text::kBlackletter14, kNameX - 2, 108, Get(13541), ink, ink, Align::Left, false);
 
     // The players: the one at this machine, then the computer players.
-    DrawText(r, Text::kGeorgia9B, kNameX, kYouY + 2, Core::Profile::Current().name, ink, ink,
-             Align::Left, false);
+    const std::string my_name = Core::Profile::Current().name.empty()
+        ? "玩家 1" : Core::Profile::Current().name;
+    DrawText(r, Text::kGeorgia9B, kNameX, kYouY + 2, my_name, ink, ink, Align::Left, false);
     const int others = s.others.selected + 1;
     for (int i = 0; i < others; ++i) {
-        DrawText(r, Text::kGeorgia9B, kNameX, kComputerY + i * kComputerPitch + 2, Get(9683),
-                 ink, ink, Align::Left, false);
+        DrawText(r, Text::kGeorgia9B, kNameX,
+                 kComputerY + i * kComputerPitch + 2,
+                 "电脑 " + std::to_string(i + 1), ink, ink, Align::Left, false);
     }
 
     // The settings, each label right-aligned against its drop-down.
@@ -751,7 +822,8 @@ void DrawSingle(SDL_Renderer* r, const Pointer& p) {
         {13542, &s.record},
     };
     for (const Check& c : checks) {
-        DrawText(r, Text::kGeorgia9B, c.c->box.x - 7, c.c->box.y + 5, Get(c.label), ink, ink,
+        const std::string label = c.label == 13542 ? "游戏录像" : Get(c.label);
+        DrawText(r, Text::kGeorgia9B, c.c->box.x - 7, c.c->box.y + 5, label, ink, ink,
                  Align::Right, false);
     }
     for (const CheckBox* c : {&s.team_together, &s.lock_teams, &s.all_techs, &s.record}) {
@@ -782,6 +854,15 @@ void DrawSingle(SDL_Renderer* r, const Pointer& p) {
 
 void SingleEvent(const SDL_Event& e, Request& request) {
     Setup& s = State();
+    if (e.type == SDL_MOUSEWHEEL) {
+        for (DropDown* d : SetupDropDowns(s)) {
+            if (!d->open) continue;
+            const int rows = DropDownRows(*d, 600);
+            const int most = std::max(0, static_cast<int>(d->items.size()) - rows);
+            d->scroll = std::clamp(d->scroll - e.wheel.y, 0, most);
+            return;
+        }
+    }
     if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
         // An open list takes the click first, whether it chooses or closes.
         for (DropDown* d : SetupDropDowns(s)) {
@@ -792,6 +873,7 @@ void SingleEvent(const SDL_Event& e, Request& request) {
                 // Choosing the player's civilisation plays its theme (RANDOM
                 // for a random civ).
                 if (d == &s.you.civ && d->selected != before) Audio::Music::Civ(d->selected);
+                s.swallow_up = true;
                 return;
             }
         }
@@ -809,6 +891,7 @@ void SingleEvent(const SDL_Event& e, Request& request) {
             }
         }
     } else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) {
+        if (s.swallow_up) { s.swallow_up = false; return; }
         if (Hit(s.start.rect, e.button.x, e.button.y)) {
             Click();
             request.setup = BuildGame(s);

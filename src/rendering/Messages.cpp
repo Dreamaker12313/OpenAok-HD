@@ -375,16 +375,28 @@ void Draw(SDL_Renderer* renderer, int win_w, int win_h, int below) {
     }
     const bool reviewing = s.review > 0 && now - s.review_at < kShowMs;
     if (!reviewing) s.review = 0;
-    const int top = view.y + sized(kFirstTop + kTextInset + (s.single_player ? kSinglePlayerDrop : 0));
     const int pitch = sized(kPitch);
-    const int left = sized(kLeft);
+    const auto panel = UIRenderer::PanelSpace(win_w, win_h);
+    const SDL_FRect well = UIRenderer::MinimapRect(panel.w, win_h);
+    const int above = static_cast<int>(std::lround(panel.FrameY(well.y))) - sized(10);
+    // B HUD: the message stack sits bottom-right, directly above the help
+    // box, right-aligned, so it neither leaves the frame nor covers help.
+    const bool b_hud = win_w > win_h * 1.6f;
+    const int block_h = (kSlots - 1) * pitch + Text::Height(line_font);
+    const SDL_Rect help = UIRenderer::HelpBox(5, win_w, win_h);
+    const int top = b_hud ? std::max(8, help.y - sized(8) - block_h) : above - block_h;
+    const int left = b_hud ? win_w - 12 : static_cast<int>(std::lround(well.x * panel.scale));
     // The newest line in the last panel and the ones before it above, as
     // many as fit; reviewing, from the line the keys have stepped back to.
     const int newest = static_cast<int>(s.lines.size()) - 1 - (reviewing ? s.review : 0);
     for (int k = 0; k < kSlots && newest - k >= 0; ++k) {
         const Line& line = s.lines[static_cast<size_t>(newest - k)];
         if (!reviewing && static_cast<int32_t>(line.until - now) <= 0) continue;
-        Text::DrawOutlined(renderer, line_font, left, top + (kSlots - 1 - k) * pitch, line.text,
+        const int width = Text::Width(line_font, line.text);
+        const int x = b_hud
+            ? std::max(8, win_w - width - 12)
+            : std::max(8, std::min(left, win_w - width - 8));
+        Text::DrawOutlined(renderer, line_font, x, top + (kSlots - 1 - k) * pitch, line.text,
                            line.colour, outline);
     }
 }

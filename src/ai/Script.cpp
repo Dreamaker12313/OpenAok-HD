@@ -133,6 +133,9 @@ struct Compiler {
         case Param::Value:
             if (value()) return true;
             break;
+        case Param::TypeOp:
+            if (w == "c:") { out = 0; return true; }
+            break;
         case Param::RelOp: {
             RelOp op{};
             if (FindRelOp(w, op)) {
@@ -157,13 +160,25 @@ struct Compiler {
         case Param::Unit:
         case Param::Building:
         case Param::Research: {
+            // HD and AoFE scripts name many DLC techs the base table does
+            // not carry yet; accept the research as a no-op rather than
+            // rejecting the whole rule file.
+            if (type == Param::Research && w.rfind("ri-", 0) == 0) {
+                out = 0;
+                return true;
+            }
+            if (Integer(w, v)) { out = v; return true; }
+            // HD's scripts research the Bombard Tower by its building name.
+            if (type == Param::Research && w == "bombard-tower") { out = 64; return true; }
             const int thing = FindThing(w);
             if (thing >= 0) {
                 const ThingKind kind = Things()[thing].kind;
                 const bool fits =
                     type == Param::Unit
                         ? (kind == ThingKind::Unit || kind == ThingKind::UniqueUnit ||
-                           kind == ThingKind::EliteUniqueUnit || kind == ThingKind::UniqueUnitLine)
+                           kind == ThingKind::EliteUniqueUnit || kind == ThingKind::UniqueUnitLine ||
+                           // unit-type-count also counts a building type
+                           (!in_action && kind == ThingKind::Building))
                     : type == Param::Building
                         ? kind == ThingKind::Building
                         : (kind == ThingKind::Research || kind == ThingKind::Age ||
@@ -229,6 +244,7 @@ struct Compiler {
         case Param::None:
             break;
         }
+        if (Enumerated(type) && Integer(w, v)) { out = v; return true; }
         // A word of another of the enumerated kinds, where one kind is
         // expected, is taken by its value: "petersen dip feeder" tributes
         // "this-any-human ally 100" -- a stance where the resource goes --

@@ -296,6 +296,14 @@ void MovementSystem::Update(entt::registry& registry, const Physics::Grid& grid,
         }
 
         Core::Fixed32 step = StepLength(identity != nullptr && owner != nullptr, rules, fixed_dt_ms);
+        // The Teutonic Knight is deliberately slow; keep any table or
+        // formation path from lifting it above its 0.7 tiles/s.
+        if (identity != nullptr &&
+            (identity->unit_id == 25 || identity->unit_id == 554)) {
+            step = Core::FixedMath::Min(
+                step, Core::Fixed32(7) / Core::Fixed32(10) *
+                      Core::Fixed32(fixed_dt_ms) / Core::Fixed32(1000));
+        }
         if (path.speed_cap.value > 0) {
             step = Core::FixedMath::Min(
                 step, path.speed_cap * Core::Fixed32(fixed_dt_ms) / Core::Fixed32(1000));

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Thor AoK</string>
+    <string name="deck_idle">在上方屏幕开始一局游戏</string>
+    <string name="deck_wood">木材</string>
+    <string name="deck_food">食物</string>
+    <string name="deck_gold">黄金</string>
+    <string name="deck_stone">石头</string>
+    <string name="deck_pop">人口</string>
+    <string name="deck_nothing">未选择任何单位</string>
+    <string name="deck_idle_villager">村民</string>
+    <string name="deck_idle_military">军队</string>
+    <string name="deck_idle_caption">空闲</string>
+    <string name="deck_town_center">城镇中心</string>
+    <string name="deck_age_up">下一时代</string>
+    <string name="deck_delete">删除</string>
+    <string name="deck_delete_confirm">确定？再次点击</string>
+    <string name="deck_menu">菜单</string>
+    <string name="deck_tab_commands">命令</string>
+    <string name="deck_tab_goto">前往</string>
+    <string name="deck_tab_game">游戏</string>
+    <string name="deck_objectives">目标</string>
+    <string name="deck_techtree">科技树</string>
+    <string name="deck_stats">统计</string>
+    <string name="deck_clock">游戏时间</string>
+    <string name="deck_flare">信号</string>
+    <string name="deck_to_selection">寻找单位</string>
+    <string name="deck_speed">速度</string>
+    <string name="deck_map_normal">地图</string>
+    <string name="deck_map_combat">战争</string>
+    <string name="deck_map_economic">经济</string>
+    <string name="deck_alert">警报</string>
+    <string name="deck_group_hint">编组为空。先选择单位，再长按此按钮保存编组。短按选择编组，再短按一次将视角移到编组。</string>
+    <string name="deck_goto_empty">你的建筑会显示在这里</string>
+    <string name="deck_placing">点击上方屏幕放置建筑</string>
+    <string name="launch_need">Thor AoK 需要《帝国时代 II：HD 版》（Steam）的游戏数据。请先在电脑上运行转换脚本（python3 android/package.py --hd &lt;Age2HD 文件夹&gt;），把生成的 OpenAoK-data 文件夹复制到本机（SD 卡即可），然后选择该文件夹。具体步骤见 README。</string>
+    <string name="launch_newer">此版本的 Thor AoK 需要比本机现有的更新的游戏数据。请用本版本的源码重新生成 OpenAoK-data 文件夹并选择它。</string>
+    <string name="launch_ready">已找到并校验游戏数据。地图显示在上方屏幕，命令面板显示在下方屏幕（单屏设备请直接触控上方屏幕）。</string>
+    <string name="choose_folder">选择数据文件夹</string>
+    <string name="play">开始游戏</string>
+    <string name="play_anyway">仍然开始</string>
+    <string name="reading">正在读取文件夹…</string>
+    <string name="copying" formatted="true">正在复制游戏数据…  %1$d / %2$d MB</string>
+</resources>

@@ -1,4 +1,7 @@
 #include "UIRenderer.h"
+#include "CommandSheet.h"
+#include "CommandPanelManager.h"
+#include "hal/stb/stb_image.h"
 
 #include "Ground.h"
 #include "HudLayout.h"
@@ -14,6 +17,7 @@
 #include "core/Profile.h"
 #include "core/Rules.h"
 #include "core/Strings.h"
+#include "thor/Thor.h"
 #include "ecs/Diplomacy.h"
 #include "ecs/Garrisons.h"
 #include "ecs/Market.h"
@@ -33,6 +37,7 @@
 #include "ecs/components/Resource.h"
 #include "ecs/components/Selectable.h"
 #include "ecs/components/Worker.h"
+#include "ecs/components/Path.h"
 #include "ecs/BuildingGeometry.h"
 #include "ecs/Buildings.h"
 #include "ecs/Players.h"
@@ -51,6 +56,7 @@
 #include "ecs/components/RallyPoint.h"
 #include "ecs/VillagerJobs.h"
 #include "hal/GraphicCache.h"
+#include "hal/Touch.h"
 #include "hal/Window.h"
 
 #include <algorithm>
@@ -65,6 +71,28 @@
 namespace Rendering {
 
 namespace {
+uint32_t PortraitSheetFor(int unit_id, int frame);
+
+SDL_Texture* UiPng(SDL_Renderer* r, const char* path) {
+    static std::unordered_map<std::string, SDL_Texture*> cache;
+    auto it = cache.find(path);
+    if (it != cache.end()) return it->second;
+    int w = 0, h = 0, channels = 0;
+    stbi_uc* pixels = stbi_load(path, &w, &h, &channels, 4);
+    SDL_Texture* texture = nullptr;
+    if (pixels != nullptr) {
+        SDL_Surface* surface = SDL_CreateRGBSurfaceFrom(pixels, w, h, 32, w * 4,
+                                                        0x000000FF, 0x0000FF00,
+                                                        0x00FF0000, 0xFF000000);
+        if (surface != nullptr) {
+            texture = SDL_CreateTextureFromSurface(r, surface);
+            SDL_FreeSurface(surface);
+        }
+        stbi_image_free(pixels);
+    }
+    cache.emplace(path, texture);
+    return texture;
+}
 
 // The game palette's greys for the button bevel: two light lines along the
 // top and left, two dark along the bottom and right.
@@ -146,6 +174,7 @@ constexpr int kSlotDisband = 15;
 // A build menu puts its way back in the bottom right corner: the buildings
 // take their own slots from the dat, and none of them uses that one.
 constexpr int kSlotCancel = 15;
+constexpr int kSlotAttackGround = 5;
 // A building's garrison: Back to Work and Ungarrison at the end of the
 // second row, the Town Center's bell in the last slot. A building has no
 // delete button; the Delete key deletes it.
@@ -228,7 +257,7 @@ constexpr int kScoreInset = 3;
 constexpr int kScoreTextY = 3;
 
 // LANGUAGE.DLL: the civilisations' names, and each one's computer players.
-constexpr int kCivNameBase = 10230;
+
 constexpr int kComputerNameBase = 4400;
 constexpr int kComputerNamesPerCiv = 20;
 constexpr int kStringCreating = 4310;
@@ -274,6 +303,8 @@ struct Hud {
     // The locked formation the selection is in, Line when none: a group sent
     // together marches in it.
     Core::Formation formation = Core::Formation::Line;
+    int stance = -1;
+    int selection_page = 0;
     // Advanced commands start shown.
     bool advanced = true;
     bool help = true;
@@ -291,6 +322,7 @@ struct Hud {
         if (entity == following) return;
         following = entity;
         page = kPageRoot;
+        selection_page = 0;
     }
 };
 
@@ -311,6 +343,26 @@ int LocalCiv(const entt::registry& registry) {
 }
 
 const HudLayout& Lay(int win_w) { return LayoutFor(win_w); }
+
+// The top bar's controls laid out against the actual frame width: the five
+// buttons end at the right edge and the age box is centred. The old fixed
+// positions came from the 1280 art and were cut off in 4:3 and narrow frames.
+HudLayout TopAligned(int win_w) {
+    HudLayout layout = Lay(win_w);
+    const int fh = CurrentFrame().h > 0 ? CurrentFrame().h : 864;
+    const float hs = std::max(1.0f, static_cast<float>(fh) / 864.0f);
+    const int button_w = static_cast<int>(std::lround(58 * hs));
+    const int button_gap = static_cast<int>(std::lround(4 * hs));
+    const int right = win_w - static_cast<int>(std::lround(8 * hs));
+    for (int b = 0; b < kBarButtonCount; ++b) {
+        layout.bar_button[b].x = right - (kBarButtonCount - b) * (button_w + button_gap);
+        layout.bar_button[b].y = static_cast<int>(std::lround(3 * hs));
+    }
+    const int age_w = std::min(static_cast<int>(std::lround(560 * hs)), win_w / 2);
+    layout.age_left = (win_w - age_w) / 2;
+    layout.age_right = layout.age_left + age_w;
+    return layout;
+}
 
 uint32_t HudArt(const HudLayout& layout, int civ) {
     return layout.art_base + static_cast<uint32_t>(std::max(0, std::min(12, civ - 1)));
@@ -464,14 +516,40 @@ std::string WithBonus(int base, int now) {
     return text;
 }
 
+// A label that must not run into the right-hand civ/player column. UTF-8
+// safe: drop whole code points, then one ellipsis.
+std::string FitLabel(int font, std::string text, int max_width) {
+    if (max_width <= 0 || Text::Width(font, text) <= max_width) return text;
+    const std::string dots = "…";
+    std::string out;
+    size_t i = 0;
+    while (i < text.size()) {
+        size_t n = 1;
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        if ((c & 0xE0) == 0xC0) n = 2;
+        else if ((c & 0xF0) == 0xE0) n = 3;
+        else if ((c & 0xF8) == 0xF0) n = 4;
+        if (i + n > text.size()) break;
+        std::string next = out + text.substr(i, n);
+        if (Text::Width(font, next + dots) > max_width) break;
+        out = std::move(next);
+        i += n;
+    }
+    return out + dots;
+}
+
 SDL_FRect CommandSlotRect(int slot, int win_w) {
     const HudLayout& layout = Lay(win_w);
     const int col = slot % 5;
     const int row = slot / 5;
+    const int bottom = CurrentFrame().h > 0 ? CurrentFrame().h : layout.height;
+    const int cellW = std::max(32, (bottom - layout.panel_top) / 3);
+    const int cellH = cellW;
+    const int startY = bottom - cellH * 3;
     return SDL_FRect{
-        static_cast<float>(layout.grid.x + col * layout.pitch_x),
-        static_cast<float>(layout.grid.y + row * layout.pitch_y),
-        40.0f, 40.0f,
+        static_cast<float>(layout.grid.x + col * cellW),
+        static_cast<float>(startY + row * cellH),
+        static_cast<float>(cellW), static_cast<float>(cellH),
     };
 }
 
@@ -505,9 +583,10 @@ UIRenderer::HudSpace SpaceFor(int win_w, int win_h, int percent, bool bottom) {
     space.w = win_w;
     space.h = win_h;
     space.bottom = bottom;
-    const HudLayout& base = LayoutForHeight(win_h);
     percent = std::clamp(percent, Core::Profile::kInterfaceSizeLeast, Core::Profile::kInterfaceSizeMost);
-    const int narrowest = std::max(base.width, (win_w * 100 + percent - 1) / percent);
+    // The part's own layout width, narrower than the frame in proportion to
+    // the requested HUD scale; DrawPart then stretches it to the frame.
+    const int narrowest = std::max(1, (win_w * 100 + percent - 1) / percent);
     if (narrowest >= win_w) return space;
     space.w = narrowest;
     space.scale = static_cast<float>(win_w) / static_cast<float>(narrowest);
@@ -647,15 +726,56 @@ void LayoutRich(const std::string& text, int base_font, int width,
 // Which game this is, so pictures of the last one are not kept for the next.
 uint32_t g_game = 1;
 
-bool MinimapButtonShown(int button) {
-    switch (button) {
-    case kIdleVillager:
-    case kHelpToggle:
-    case kAdvancedCommands:
-        return true;
-    default:
-        return HudState().advanced;
+bool MinimapButtonShown(int) {
+    // Every button around the minimap stays live.
+    return true;
+}
+
+SDL_Rect MouseModeButtonRectImpl(int win_w, int win_h) {
+    if (!Core::Profile::Current().show_side_buttons) return SDL_Rect{0, 0, 0, 0};
+    const UIRenderer::HudSpace panel = UIRenderer::PanelSpace(win_w, win_h);
+    const float hud = std::max(panel.scale, Core::Profile::Current().panel_size / 100.0f);
+    const int fh = CurrentFrame().h > 0 ? CurrentFrame().h : 864;
+    const float hs = std::max(1.0f, static_cast<float>(fh) / 864.0f);
+    const HudLayout& layout = Lay(win_w);
+    const int size = std::max(48, static_cast<int>(std::lround(72 * hud * hs)));
+    const int gap = std::max(4, static_cast<int>(std::lround(6 * hud * hs)));
+    const int panel_top = static_cast<int>(std::lround(panel.FrameY(layout.panel_top)));
+    return SDL_Rect{static_cast<int>(std::lround(6 * hud * hs)),
+                    panel_top - size - gap, size, size};
+}
+
+SDL_Rect ShiftButtonRectImpl(int win_w, int win_h) {
+    if (!Core::Profile::Current().show_side_buttons) return SDL_Rect{0, 0, 0, 0};
+    const SDL_Rect mouse = MouseModeButtonRectImpl(win_w, win_h);
+    return SDL_Rect{mouse.x, mouse.y - mouse.h - std::max(4, mouse.h / 10), mouse.w, mouse.h};
+}
+
+SDL_Rect GroupButtonRectImpl(int win_w, int win_h, int group) {
+    const UIRenderer::HudSpace panel = UIRenderer::PanelSpace(win_w, win_h);
+    const HudLayout& base = LayoutForHeight(win_h);
+    const float hud = std::max(panel.scale,
+                               Core::Profile::Current().panel_size / 100.0f);
+    const int bottom = CurrentFrame().h > 0 ? CurrentFrame().h : base.height;
+    const float hs = std::max(1.0f, static_cast<float>(bottom) / 864.0f);
+    const int panel_h = std::max(1, bottom - base.panel_top);
+    const int cmd_cell = std::max(32, panel_h / 3);
+    const int size = std::max(16, static_cast<int>(std::lround(cmd_cell * 0.78)));
+    const int pitch = std::max(18, static_cast<int>(std::lround(cmd_cell * 0.92)));
+    {
+        // The left end of the gap between the selection panel and the
+        // command grid.
+        const int start_x = base.selection.x + base.selection.w +
+                            static_cast<int>(std::lround(300 * hs));
+        const int start_y = base.panel_top + panel_h - 2 * size -
+                            static_cast<int>(std::lround(10 * hs));
+        const int col = group % 4;
+        const int row = group / 4;
+        return SDL_Rect{start_x + col * pitch, start_y + row * size, size, size};
     }
+    const int right = static_cast<int>(std::lround((base.minimap.x - 110) * hud));
+    return SDL_Rect{right + static_cast<int>(std::lround(2 * hud)) + group * pitch,
+                    win_h - static_cast<int>(std::lround(96 * hud)), size, size};
 }
 
 SDL_Rect MinimapButtonRect(const HudLayout& layout, int button) {
@@ -670,6 +790,29 @@ SDL_Rect MinimapButtonRect(const HudLayout& layout, int button) {
         }
     }
     return SDL_Rect{layout.minimap_button[button].x, layout.minimap_button[button].y, w, h};
+}
+
+// The B HUD's single-column rail: six buttons, evenly down the panel.
+constexpr int kBMinimapButtons[7] = {kSignalAllies, kIdleVillager, kStatistics,
+                                     kHelpToggle, kNormalMode, kEconomicMode, kCombatMode};
+SDL_Rect BMinimapButtonRect(const HudLayout& layout, int slot) {
+    // The B panel runs to the frame bottom, not to the 720px base. Size and
+    // pitch are computed from that real height so the last button is at the
+    // bottom edge with an even gap.
+    const int bottom = CurrentFrame().h > 0 ? CurrentFrame().h : layout.height;
+    const int panel_h = std::max(120, bottom - layout.panel_top);
+    const float hs = std::max(1.0f, static_cast<float>(bottom) / 864.0f);
+    const int base = std::min(28, std::max(18, (panel_h - 16) / 7));
+    const int size = std::max(18, static_cast<int>(std::lround(base * hs)));
+    const int pad = static_cast<int>(std::lround(8 * hs));
+    const int pitch = std::max(size, (panel_h - 2 * pad - size) / 6);
+    // The well ends 58 design pixels left of the selection panel; centre the
+    // rail in that strip so it touches neither the map nor the panel.
+    // The minimap well's right edge is fixed at selection.x - 58 in the
+    // layout; centre the rail in that strip.
+    const int gap = std::max(size + 4, 58);
+    const int x = layout.selection.x - gap + (gap - size) / 2;
+    return SDL_Rect{x, layout.panel_top + pad + slot * pitch, size, size};
 }
 
 } // namespace
@@ -700,13 +843,21 @@ bool UIRenderer::MinimapUnproject(const SDL_FRect& well, float px, float py,
 }
 
 SDL_FRect UIRenderer::MinimapRect(int win_w, int win_h) {
-    (void)win_h;
-    const SDL_Rect& m = Lay(win_w).minimap;
+    const HudLayout& layout = Lay(win_w);
+    if (layout.grid.x > layout.width / 2) {
+        const int x = 6;
+        const int y = layout.panel_top + 8;
+        return SDL_FRect{static_cast<float>(x), static_cast<float>(y),
+                         static_cast<float>(std::max(40, layout.selection.x - x - 58)),
+                         static_cast<float>(std::max(40, win_h - y - 8))};
+    }
+    const SDL_Rect& m = layout.minimap;
     return SDL_FRect{static_cast<float>(m.x), static_cast<float>(m.y),
                      static_cast<float>(m.w), static_cast<float>(m.h)};
 }
 
 bool UIRenderer::PointOverHud(int win_w, int win_h, int x, int y) {
+    if (Thor::Dual()) return false;
     if (x < 0 || y < 0 || x >= win_w || y >= win_h) return false;
     const HudLayout& layout = Lay(win_w);
     // The art's own pixels decide: the world shows through wherever the frame
@@ -733,9 +884,13 @@ bool UIRenderer::PointOverHud(int win_w, int win_h, int x, int y) {
 }
 
 int UIRenderer::BarButtonAt(int win_w, int x, int y) {
-    const HudLayout& layout = Lay(win_w);
+    const HudLayout layout = TopAligned(win_w);
+    const int fh = CurrentFrame().h > 0 ? CurrentFrame().h : 864;
+    const float hs = std::max(1.0f, static_cast<float>(fh) / 864.0f);
     for (int b = 0; b < kBarButtonCount; ++b) {
-        const SDL_Rect r = {layout.bar_button[b].x, layout.bar_button[b].y, 50, 17};
+        const SDL_Rect r = {layout.bar_button[b].x, layout.bar_button[b].y,
+                            static_cast<int>(std::lround(58 * hs)),
+                            static_cast<int>(std::lround(20 * hs))};
         if (Inside(r, x, y)) return b;
     }
     return -1;
@@ -745,7 +900,20 @@ int UIRenderer::MinimapButtonAt(int win_w, int x, int y) {
     const HudLayout& layout = Lay(win_w);
     for (int b = 0; b < kMinimapButtonCount; ++b) {
         if (!MinimapButtonShown(b)) continue;
-        if (Inside(MinimapButtonRect(layout, b), x, y)) return b;
+        SDL_Rect r = (layout.grid.x > layout.width / 2)
+                         ? BMinimapButtonRect(layout, b)
+                         : MinimapButtonRect(layout, b);
+        // Fingers miss a 25px button easily, especially after HUD scaling.
+        // Keep the drawn icon the same but give the hit test a margin.
+        const int fh = CurrentFrame().h > 0 ? CurrentFrame().h : 864;
+        const float hs = std::max(1.0f, static_cast<float>(fh) / 864.0f);
+        const int margin = std::max(6, static_cast<int>(std::lround(
+            9 * Core::Profile::Current().panel_size / 100.0 * hs)));
+        r.x -= margin;
+        r.y -= margin;
+        r.w += margin * 2;
+        r.h += margin * 2;
+        if (Inside(r, x, y)) return b;
     }
     return -1;
 }
@@ -757,8 +925,12 @@ bool UIRenderer::ActivateMinimapButton(int button) {
     case kHelpToggle: hud.help = !hud.help; break;
     case kStatistics: hud.statistics = !hud.statistics; break;
     case kNormalMode: hud.minimap_mode = 0; break;
-    case kCombatMode: hud.minimap_mode = 1; break;
-    case kEconomicMode: hud.minimap_mode = 2; break;
+    case kCombatMode:
+        hud.minimap_mode = hud.minimap_mode == 1 ? 0 : 1;
+        break;
+    case kEconomicMode:
+        hud.minimap_mode = hud.minimap_mode == 2 ? 0 : 2;
+        break;
     case kIdleVillager: return true;
     default: break;
     }
@@ -768,6 +940,7 @@ bool UIRenderer::ActivateMinimapButton(int button) {
 bool UIRenderer::AdvancedCommands() { return HudState().advanced; }
 
 void UIRenderer::ShowAdvancedCommands() { HudState().advanced = true; }
+void UIRenderer::CloseBuildMenu() { HudState().page = kPageRoot; }
 bool UIRenderer::HelpShown() { return HudState().help; }
 int UIRenderer::MinimapMode() { return HudState().minimap_mode; }
 void UIRenderer::SetWorldHint(int string_id) { HudState().world_hint = string_id; }
@@ -776,7 +949,7 @@ void UIRenderer::ToggleClock() { HudState().clock = !HudState().clock; }
 // The world between the bar and the panel, in the frame, at their sizes.
 SDL_Rect UIRenderer::ViewRect(int win_w, int win_h) {
     const HudSpace top = TopSpace(win_w, win_h);
-    const HudSpace panel = PanelSpace(win_w, win_h);
+    const UIRenderer::HudSpace panel = UIRenderer::PanelSpace(win_w, win_h);
     const int y = static_cast<int>(std::lround(Lay(top.w).top_bar_h * top.scale));
     const int bottom = static_cast<int>(std::lround(panel.FrameY(static_cast<float>(Lay(panel.w).panel_top))));
     return SDL_Rect{0, y, win_w, bottom - y};
@@ -794,11 +967,17 @@ void UIRenderer::HudSpace::ToSpace(int fx, int fy, int& x, int& y) const {
 }
 
 UIRenderer::HudSpace UIRenderer::TopSpace(int win_w, int win_h) {
-    return SpaceFor(win_w, win_h, Core::Profile::Current().top_bar_size, false);
+    // The top bar follows the same HUD preset as the bottom panel.
+    return SpaceFor(win_w, win_h, Core::Profile::Current().panel_size, false);
 }
 
 UIRenderer::HudSpace UIRenderer::PanelSpace(int win_w, int win_h) {
     return SpaceFor(win_w, win_h, Core::Profile::Current().panel_size, true);
+}
+
+int HudScalePercent() {
+    const int h = CurrentFrame().h > 0 ? CurrentFrame().h : 864;
+    return std::max(100, static_cast<int>(std::lround(100.0 * h / 864.0)));
 }
 
 int UIRenderer::TextPercent() {
@@ -807,13 +986,14 @@ int UIRenderer::TextPercent() {
 }
 
 bool UIRenderer::OverInterface(int win_w, int win_h, int x, int y) {
+    if (Thor::Dual()) return false;
     if (x < 0 || y < 0 || x >= win_w || y >= win_h) return false;
     const int split = HudSplit(LayoutForHeight(win_h));
     const HudSpace top = TopSpace(win_w, win_h);
     int px = 0, py = 0;
     top.ToSpace(x, y, px, py);
     if (py < split && PointOverHud(top.w, win_h, px, py)) return true;
-    const HudSpace panel = PanelSpace(win_w, win_h);
+    const UIRenderer::HudSpace panel = UIRenderer::PanelSpace(win_w, win_h);
     panel.ToSpace(x, y, px, py);
     return py >= split && PointOverHud(panel.w, win_h, px, py);
 }
@@ -1110,13 +1290,19 @@ void UIRenderer::DrawScores(ECS::Simulation& sim, SDL_Renderer* sdl_r, int win_w
         if (a.score != b.score) return a.score > b.score;
         return a.player > b.player;
     });
-    // Fifteen 251x20 panels stacked up from the view's lower right corner,
-    // four pixels in; the list ends on the lowest.
+    const bool b_hud = win_w > win_h * 1.6f;
     const SDL_Rect view = ViewRect(win_w, win_h);
-    const int right = view.x + view.w - TextScaled(4);
-    const int bottom = view.y + view.h - TextScaled(4);
     const int line_h = TextScaled(kScoreLineH);
-    const int top = bottom - count * line_h;
+    const int right = b_hud ? win_w - TextScaled(10) : view.x + view.w - TextScaled(4);
+    // The B HUD puts the scores under the top-right buttons, clear of the
+    // top bar itself; the old HUD keeps them at the lower right.
+    int top = b_hud ? static_cast<int>(std::lround(win_h * 48.0 / 720.0)) + TextScaled(8)
+                    : view.y + view.h - TextScaled(4) - count * line_h;
+    if (b_hud && count > 0) {
+        const int panel_top = static_cast<int>(std::lround(win_h * 560.0 / 720.0));
+        top = std::max(static_cast<int>(std::lround(win_h * 48.0 / 720.0)) + TextScaled(8),
+                       std::min(top, panel_top - count * line_h - TextScaled(8)));
+    }
     const int font = Text::Scaled(kPanelFont, TextPercent());
     const SDL_Color outline = kBlack;
     for (int i = 0; i < count; ++i) {
@@ -1133,7 +1319,7 @@ void UIRenderer::DrawScores(ECS::Simulation& sim, SDL_Renderer* sdl_r, int win_w
         const bool out = outcome != nullptr && outcome->Defeated(line.player);
         const int width = Text::Width(font, text);
         const int x = right - TextScaled(kScoreInset) - width;
-        const int y = top + i * line_h + TextScaled(kScoreTextY);
+        const int y = top + i * line_h + (b_hud ? 0 : TextScaled(kScoreTextY));
         const SDL_Color colour = PlayerTextColour(line.player);
         Text::DrawOutlined(sdl_r, font, x, y, text, colour, outline);
         if (out) Text::StrikeOut(sdl_r, font, x, y, width, colour);
@@ -1157,6 +1343,9 @@ int UIRenderer::TakeDialogRequest() {
 
 void UIRenderer::DrawMinimap(ECS::Simulation& sim, Renderer& renderer,
                              SDL_Renderer* sdl_r, int win_w, int win_h) {
+    // The minimap block borrows the civilisation's own left panel material.
+    const HudLayout& hd = Lay(win_w);
+    // The B layout draws its own minimap frame.
     // The view's outline is the whole frame's, whatever the panel's size.
     const Frame& frame = CurrentFrame();
     DrawMinimapIn(sim, renderer, sdl_r, MinimapRect(win_w, win_h),
@@ -1166,9 +1355,20 @@ void UIRenderer::DrawMinimap(ECS::Simulation& sim, Renderer& renderer,
     // The buttons round it, over everything: lit while pressed, and the mode
     // in force lit for good.
     const HudLayout& layout = Lay(win_w);
+    const HudSpace panel_space = PanelSpace(win_w, win_h);
+    const SDL_FRect well = MinimapRect(panel_space.w, win_h);
+    HAL::Touch::SetMinimapRect(static_cast<int>(std::lround(well.x * panel_space.scale)),
+                               static_cast<int>(std::lround(panel_space.FrameY(well.y))),
+                               static_cast<int>(std::lround(well.w * panel_space.scale)),
+                               static_cast<int>(std::lround(well.h * panel_space.scale)));
     int mx = 0, my = 0;
     bool held = false;
-    Mouse(mx, my, held);
+    float pad_x = 0.0f, pad_y = 0.0f;
+    if (HAL::Touch::SimulatedCursor(pad_x, pad_y)) {
+        mx = static_cast<int>(pad_x); my = static_cast<int>(pad_y);
+    } else {
+        Mouse(mx, my, held);
+    }
     const Hud& hud = HudState();
     for (int b = 0; b < kMinimapButtonCount; ++b) {
         if (!MinimapButtonShown(b)) continue;
@@ -1555,6 +1755,12 @@ int HotkeyItemFor(int group, int unit_id) {
 // Whether a unit's panel has the Garrison button: by its class -- foot
 // soldiers, villagers, cavalry, monks, the King -- and never for unit 700.
 bool GarrisonButton(const entt::registry& registry, entt::entity unit) {
+    // A ram or transport carries troops even though its unit class is not in
+    // the infantry/building whitelist below.
+    if (registry.all_of<ECS::Components::Garrison>(unit) &&
+        !registry.all_of<ECS::Components::Building>(unit)) {
+        return true;
+    }
     const auto* id = registry.try_get<ECS::Components::Identity>(unit);
     if (id == nullptr || id->unit_id == 700) return false;
     const auto* rules = ECS::Players::UnitOf(registry, LocalViewer(), id->unit_id);
@@ -1576,15 +1782,51 @@ void BindHotkey(UIRenderer::Command* cmd, int group, int item) {
 
 } // namespace
 
+std::string CommandCostText(const Core::Rules::Cost* costs, int count) {
+    std::string out;
+    for (int i = 0; i < count; ++i) {
+        if (costs[i].resource < 0 || costs[i].amount <= 0) continue;
+        if (!out.empty()) out += " / ";
+        out += Core::ConfigManager::Get().GetResourceName(costs[i].resource) + " " +
+               std::to_string(costs[i].amount);
+    }
+    return out;
+}
+
 int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
                               Command* out, int max_out) {
     (void)win_h;
     auto& registry = sim.GetRegistry();
     auto& cfg = Core::ConfigManager::Get();
     const entt::entity selected = PrimarySelection(sim);
+    Command slots[kCommandSlots]{};
     if (selected == entt::null || max_out <= 0) {
         HudState().page = kPageRoot;
-        return 0;
+        if (max_out <= 0) return 0;
+        // The default card: four always-useful buttons, in a neat 2x2.
+        struct Default { int slot; CommandKind kind; int frame; int name; uint32_t sheet; };
+        static const Default defaults[] = {
+            {1, CommandKind::FindTownCenter, 45, 19026, 0},
+            {2, CommandKind::IdleVillager, 83, 40108, 1},
+            {3, CommandKind::IdleMilitary, 104, 40108, 1},
+        };
+        int written = 0;
+        for (const Default& d : defaults) {
+            Command& cmd = slots[d.slot - 1];
+            cmd.rect = CommandSlotRect(d.slot - 1, win_w);
+            cmd.slot = d.slot;
+            cmd.kind = d.kind;
+            cmd.icon_slp = d.sheet == 1 ? cfg.UnitIconSlp() : cfg.CommandIconSlp();
+            cmd.icon_frame = d.frame;
+            cmd.name_string = d.name;
+            cmd.enabled = true;
+            cmd.affordable = true;
+            ++written;
+        }
+        for (int i = 0; i < kCommandSlots && written < max_out; ++i) {
+            if (slots[i].icon_frame >= 0) out[written++] = slots[i];
+        }
+        return written;
     }
 
     // Selecting something else always lands on the first page.
@@ -1592,8 +1834,6 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
     const bool advanced = HudState().advanced;
 
     // Slots are claimed by ButtonID; the first claim of a slot wins.
-    Command slots[kCommandSlots];
-
     auto claim = [&](int button) -> Command* {
         if (button < 1 || button > kCommandSlots) return nullptr;
         Command& cmd = slots[button - 1];
@@ -1646,6 +1886,9 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
     // A unit's button, at the slot its own rules name: something to train, or
     // a building to place from a villager's build menu.
     auto place = [&](int unit_id, bool building, bool enabled) {
+        // A data placeholder with no name at all is not a real command. DLC
+        // units can have a blank interface name but a real dat name/icon.
+        if (cfg.GetUnitName(unit_id).empty() && cfg.GetUnitDatName(unit_id).empty()) return;
         const auto* rules = ECS::Players::UnitOf(registry, LocalViewer(), unit_id);
         if (!rules) return;
         Command* cmd = claim(rules->button);
@@ -1653,10 +1896,11 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
         cmd->kind = CommandKind::Produce;
         cmd->unit_id = unit_id;
         cmd->places_building = building;
-        cmd->icon_slp = IconSheetFor(unit_id);
+        cmd->icon_slp = PortraitSheetFor(unit_id, rules->icon);
         cmd->icon_frame = rules->icon;
         cmd->affordable = CanAfford(registry, rules->costs, rules->cost_count);
         cmd->enabled = enabled;
+        cmd->cost_text = CommandCostText(rules->costs, rules->cost_count);
         cmd->hotkey_group = hotkey_group;
         cmd->hotkey_item = HotkeyItemFor(hotkey_group, unit_id);
     };
@@ -1675,6 +1919,7 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
         cmd->icon_frame = tech->icon;
         cmd->affordable = CanAfford(registry, status.costs, status.cost_count);
         cmd->enabled = enabled;
+        cmd->cost_text = CommandCostText(status.costs, status.cost_count);
     };
 
     auto page_switch = [&](int slot, int frame, int page, int name) {
@@ -1704,7 +1949,11 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
         hotkey_group = Core::Hotkeys::kBuild;
         for (int unit_id = 0; unit_id < static_cast<int>(unit_rules.size()); ++unit_id) {
             const auto* rules = ECS::Players::UnitOf(registry, LocalViewer(), unit_id);
-            if (!rules || !rules->enabled || rules->train_loc != own_worker->gatherer) continue;
+            int train_loc = rules != nullptr ? rules->train_loc : -1;
+            if (train_loc < 0) {
+                if (const auto* ui = cfg.GetUnitInterface(unit_id)) train_loc = ui->train_location;
+            }
+            if (!rules || !rules->enabled || train_loc != own_worker->gatherer) continue;
             place(unit_id, true, true);
         }
     } else if (registry.all_of<ECS::Components::Worker>(selected)) {
@@ -1736,7 +1985,11 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
                 ECS::Components::VillagerJob::Build, false);
             for (int unit_id = 0; unit_id < static_cast<int>(unit_rules.size()); ++unit_id) {
                 const auto* rules = ECS::Players::UnitOf(registry, LocalViewer(), unit_id);
-                if (!rules || !rules->enabled || rules->train_loc != builder) continue;
+                int train_loc = rules != nullptr ? rules->train_loc : -1;
+                if (train_loc < 0) {
+                    if (const auto* ui = cfg.GetUnitInterface(unit_id)) train_loc = ui->train_location;
+                }
+                if (!rules || !rules->enabled || train_loc != builder) continue;
                 const auto* ui = cfg.GetUnitInterface(unit_id);
                 if (ui && ui->interface_kind == page) place(unit_id, true, true);
             }
@@ -1753,7 +2006,8 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
         order(kSlotUnitDelete, CommandKind::Delete, kIconDelete, 4941);
         garrison();
     } else if (const auto* combat = registry.try_get<ECS::Components::Combat>(selected);
-               combat != nullptr && !registry.all_of<ECS::Components::Building>(selected)) {
+               combat != nullptr && !registry.all_of<ECS::Components::Building>(selected) &&
+               !registry.all_of<ECS::Components::Monk>(selected)) {
         // A trebuchet set up packs again, its Pack where another unit's
         // standing orders go.
         const bool trebuchet = ECS::Packing::Packs(registry, selected);
@@ -1776,6 +2030,7 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
                 BindHotkey(order(kSlotFollow, CommandKind::Follow, kIconFollow, 4937),
                            HK::kMilitary, HK::kFollow);
             }
+            HudState().stance = static_cast<int>(combat->stance);
             static const int kStanceHelp[4] = {4933, 4934, 4922, 4935};
             static const int kStanceKey[4] = {HK::kAggressive, HK::kDefensive,
                                               HK::kStandGround, HK::kNoAttack};
@@ -1811,11 +2066,23 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
             BindHotkey(order(kSlotStop, CommandKind::Stop, kIconStop, 4905),
                        HK::kUnitCommands, HK::kStop);
         }
+        if (registry.all_of<ECS::Components::Garrison>(selected) &&
+            ECS::Garrisons::Count(registry, selected) > 0) {
+            BindHotkey(order(kSlotUnload, CommandKind::Unload, kIconUnload, 4907),
+                       HK::kUnitCommands, HK::kUnload);
+        }
         BindHotkey(order(kSlotUnitDelete, CommandKind::Delete, kIconDelete, 4941),
                    HK::kUnitCommands, HK::kDelete);
         if (GarrisonButton(registry, selected)) {
             BindHotkey(garrison(),
                        HK::kUnitCommands, HK::kGarrison);
+        }
+        const auto* picked_id = registry.try_get<ECS::Components::Identity>(selected);
+        const std::string picked_name = picked_id != nullptr ? cfg.GetUnitName(picked_id->unit_id) : "";
+        if (picked_name.find("TREBU") != std::string::npos ||
+            picked_name.find("CANNON") != std::string::npos ||
+            picked_name.find("BOMBARD") != std::string::npos) {
+            order(kSlotAttackGround, CommandKind::AttackGround, 58, 41110);
         }
     } else if (!registry.all_of<ECS::Components::Building>(selected) &&
                registry.all_of<ECS::Components::Identity, ECS::Components::Transform>(selected)) {
@@ -1847,6 +2114,11 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
                            HK::kUnitCommands, HK::kHeal);
             }
         }
+        if (registry.all_of<ECS::Components::RelicBearer>(selected)) {
+            if (Command* cmd = order(kSlotConvert, CommandKind::DropRelic, kIconConvert, 41016)) {
+                cmd->choice = 0;
+            }
+        }
         if (ECS::Garrisons::IsTransport(registry, selected) &&
             ECS::Garrisons::Count(registry, selected) > 0) {
             BindHotkey(order(kSlotUnload, CommandKind::Unload, kIconUnload, 4907),
@@ -1854,6 +2126,11 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
         }
         BindHotkey(order(kSlotStop, CommandKind::Stop, kIconStop, 4905),
                    HK::kUnitCommands, HK::kStop);
+        if (registry.all_of<ECS::Components::Garrison>(selected) &&
+            ECS::Garrisons::Count(registry, selected) > 0) {
+            BindHotkey(order(kSlotUnload, CommandKind::Unload, kIconUnload, 4907),
+                       HK::kUnitCommands, HK::kUnload);
+        }
         BindHotkey(order(kSlotUnitDelete, CommandKind::Delete, kIconDelete, 4941),
                    HK::kUnitCommands, HK::kDelete);
         if (GarrisonButton(registry, selected)) {
@@ -1894,12 +2171,21 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
             bool trains = false;
             for (int unit_id = 0; unit_id < static_cast<int>(unit_rules.size()); ++unit_id) {
                 const auto* rules = ECS::Players::UnitOf(registry, LocalViewer(), unit_id);
-                if (!rules || !rules->enabled || rules->train_loc != building_id) continue;
+                int train_loc = rules != nullptr ? rules->train_loc : -1;
+                if (train_loc < 0) {
+                    if (const auto* ui = cfg.GetUnitInterface(unit_id)) train_loc = ui->train_location;
+                }
+                if (!rules || !rules->enabled || train_loc != building_id) continue;
                 place(unit_id, false, shared_room);
                 trains = true;
             }
-            // Where what it trains gathers.
-            if (trains) {
+            // Only a building that actually trains troops gets a rally point.
+            // Hidden/editor units and odd data entries used to give one to
+            // storehouses, houses and other non-production buildings.
+            static constexpr int kRallyBuildings[] = {12, 45, 49, 82, 84, 87, 101, 104, 109};
+            bool rally = false;
+            for (int id : kRallyBuildings) rally = rally || id == building_id;
+            if (trains && rally) {
                 BindHotkey(order(kSlotGatherPoint, CommandKind::GatherPoint, kIconGatherPoint, 4944),
                            Core::Hotkeys::kUnitCommands, Core::Hotkeys::kGatherPoint);
             }
@@ -1988,11 +2274,158 @@ int UIRenderer::BuildCommands(ECS::Simulation& sim, int win_w, int win_h,
                 cmd->choice = gate->locked ? 0 : 1;
             }
         }
+        // Deleting a building: the skull in the last free slot, and the
+        // Delete key, as every unit already has.
+        if (Command* cmd = order(kCommandSlots, CommandKind::Delete, kIconDelete, 4941)) {
+            BindHotkey(cmd, Core::Hotkeys::kUnitCommands, Core::Hotkeys::kDelete);
+        }
     }
 
+    // Reading order: construction/repair first, high-frequency and
+    // destructive orders last. The rect and slot are rewritten together so a
+    // moved icon always keeps its hit box.
+    Command ordered[kCommandSlots]{};
+    int count = 0;
+    for (int i = 0; i < kCommandSlots; ++i) {
+        if (slots[i].icon_frame >= 0 && slots[i].kind != CommandKind::Caption) {
+            ordered[count++] = slots[i];
+        }
+    }
+    bool has_repair = false, has_train = false, has_bell = false;
+    bool has_build_page = false, has_gate = false, has_market = false;
+    bool has_research = false, has_pack = false;
+    bool has_heal = false, has_convert = false, has_drop_relic = false;
+    bool has_unload = false, has_garrison = false, has_ungarrison = false, has_back = false;
+    for (int i = 0; i < count; ++i) {
+        const Command& c = ordered[i];
+        has_repair = has_repair || c.kind == CommandKind::Repair;
+        has_train = has_train || (c.kind == CommandKind::Produce && !c.places_building);
+        has_bell = has_bell || c.kind == CommandKind::TownBell;
+        has_build_page = has_build_page || c.kind == CommandKind::SwitchPage ||
+                         (c.kind == CommandKind::Produce && c.places_building);
+        has_gate = has_gate || c.kind == CommandKind::LockGate;
+        has_market = has_market || c.kind == CommandKind::Buy || c.kind == CommandKind::Sell;
+        has_research = has_research || c.kind == CommandKind::Research;
+        has_pack = has_pack || c.kind == CommandKind::Pack;
+        has_heal = has_heal || c.kind == CommandKind::Heal;
+        has_convert = has_convert || c.kind == CommandKind::Convert;
+        has_drop_relic = has_drop_relic || c.kind == CommandKind::DropRelic;
+        has_unload = has_unload || c.kind == CommandKind::Unload;
+        has_garrison = has_garrison || c.kind == CommandKind::Garrison;
+        has_ungarrison = has_ungarrison || c.kind == CommandKind::Ungarrison;
+        has_back = has_back || c.kind == CommandKind::BackToWork;
+    }
+    const bool villager = has_repair || has_build_page;
+    const bool market = has_market && !has_bell;
+    const bool town_center = has_bell;
+    const bool production = has_train && !town_center;
+    const bool pure_building = has_research && !villager && !town_center && !production &&
+                               !has_gate && !has_pack;
+    const bool garrison_building = has_ungarrison && !villager && !town_center && !production &&
+                                   !has_gate && !has_pack && !pure_building;
+    const bool caster = has_heal || has_convert || has_drop_relic;
+    const bool transport = has_unload;
+    auto rank = [&](const Command& cmd) {
+        if (transport) {
+            if (cmd.kind == CommandKind::Unload) return 0;
+            if (cmd.kind == CommandKind::Stop) return 1;
+            if (cmd.kind == CommandKind::Delete) return 2;
+            if (cmd.kind == CommandKind::Garrison) return 3;
+            return 10;
+        }
+        if (garrison_building) {
+            if (cmd.kind == CommandKind::Ungarrison) return 0;
+            if (cmd.kind == CommandKind::Garrison) return 1;
+            if (cmd.kind == CommandKind::Delete) return 2;
+            if (cmd.kind == CommandKind::Stop) return 3;
+            if (cmd.kind == CommandKind::BackToWork) return 4;
+            return 10;
+        }
+        if (caster) {
+            if (cmd.kind == CommandKind::Heal) return 0;
+            if (cmd.kind == CommandKind::Convert) return 1;
+            if (cmd.kind == CommandKind::DropRelic) return 2;
+            if (cmd.kind == CommandKind::Stop) return 3;
+            if (cmd.kind == CommandKind::Delete) return 4;
+            if (cmd.kind == CommandKind::Garrison) return 5;
+            return 10;
+        }
+        if (has_gate) {
+            if (cmd.kind == CommandKind::LockGate) return 0;
+            if (cmd.kind == CommandKind::Delete) return 1;
+            if (cmd.kind == CommandKind::Stop) return 2;
+            return 10;
+        }
+        if (villager) {
+            if (cmd.kind == CommandKind::SwitchPage ||
+                (cmd.kind == CommandKind::Produce && cmd.places_building)) return 0;
+            if (cmd.kind == CommandKind::Repair) return 1;
+            if (cmd.kind == CommandKind::Delete) return 2;
+            if (cmd.kind == CommandKind::Stop) return 3;
+            if (cmd.kind == CommandKind::Garrison) return 4;
+            if (cmd.kind == CommandKind::CancelOrder) return 14;
+            return 10;
+        }
+        if (market) {
+            if (cmd.kind == CommandKind::Buy || cmd.kind == CommandKind::Sell) return 0;
+            if (cmd.kind == CommandKind::Research) return 1;
+            if (cmd.kind == CommandKind::Stop) return 2;
+            if (cmd.kind == CommandKind::Delete) return 3;
+            return 10;
+        }
+        if (town_center) {
+            if (cmd.kind == CommandKind::Produce && !cmd.places_building) return 0;
+            if (cmd.kind == CommandKind::Research) return 1;
+            if (cmd.kind == CommandKind::SwitchPage) return 2;
+            if (cmd.kind == CommandKind::TownBell) return 3;
+            if (cmd.kind == CommandKind::BackToWork) return 4;
+            if (cmd.kind == CommandKind::Buy || cmd.kind == CommandKind::Sell) return 5;
+            if (cmd.kind == CommandKind::GatherPoint) return 6;
+            return 10;
+        }
+        if (production) {
+            if (cmd.kind == CommandKind::Produce) return 0;
+            if (cmd.kind == CommandKind::Research) return 4;
+            if (cmd.kind == CommandKind::Garrison || cmd.kind == CommandKind::Ungarrison) return 5;
+            if (cmd.kind == CommandKind::BackToWork) return 5;
+            if (cmd.kind == CommandKind::GatherPoint) return 6;
+            if (cmd.kind == CommandKind::CancelOrder || cmd.kind == CommandKind::Stop) return 6;
+            if (cmd.kind == CommandKind::Delete) return 7;
+            return 10;
+        }
+        if (pure_building) {
+            if (cmd.kind == CommandKind::Research) return 0;
+            if (cmd.kind == CommandKind::CancelOrder) return 1;
+            if (cmd.kind == CommandKind::Stop) return 2;
+            if (cmd.kind == CommandKind::Delete) return 3;
+            return 10;
+        }
+        if (has_pack) {
+            if (cmd.kind == CommandKind::Pack) return 0;
+            if (cmd.kind == CommandKind::Stop) return 1;
+            if (cmd.kind == CommandKind::Delete) return 2;
+            if (cmd.kind == CommandKind::Garrison) return 3;
+            return 10;
+        }
+        // A selected ordinary unit.
+        if (cmd.kind == CommandKind::Stop) return 0;
+        if (cmd.kind == CommandKind::Delete) return 1;
+        if (cmd.kind == CommandKind::Garrison) return 2;
+        if (cmd.kind == CommandKind::GatherPoint ||
+            cmd.kind == CommandKind::RemoveGatherPoint) return 3;
+        if (cmd.kind == CommandKind::Formation ||
+            cmd.kind == CommandKind::Stance) return 4;
+        if (cmd.kind == CommandKind::CancelOrder) return 2;
+        return 10;
+    };
+    std::stable_sort(ordered, ordered + count,
+                     [&](const Command& a, const Command& b) { return rank(a) < rank(b); });
     int written = 0;
-    for (int i = 0; i < kCommandSlots && written < max_out; ++i) {
-        if (slots[i].icon_frame >= 0) out[written++] = slots[i];
+    for (int i = 0; i < count && written < max_out; ++i) {
+        Command cmd = ordered[i];
+        cmd.slot = i + 1;
+        cmd.rect = CommandSlotRect(i, win_w);
+        out[written++] = cmd;
     }
     return written;
 }
@@ -2053,6 +2486,8 @@ UIRenderer::Action UIRenderer::ActivateCommand(const Command& command) {
         return Action::Pack;
     case CommandKind::Convert:
         return Action::Convert;
+    case CommandKind::DropRelic:
+        return Action::DropRelic;
     case CommandKind::Heal:
         return Action::Heal;
     case CommandKind::Unload:
@@ -2065,6 +2500,14 @@ UIRenderer::Action UIRenderer::ActivateCommand(const Command& command) {
         return Action::CancelOrder;
     case CommandKind::BackToWork:
         return Action::BackToWork;
+    case CommandKind::FindTownCenter:
+        return Action::FindTownCenter;
+    case CommandKind::IdleVillager:
+        return Action::IdleVillager;
+    case CommandKind::IdleMilitary:
+        return Action::IdleMilitary;
+    case CommandKind::AttackGround:
+        return Action::AttackGround;
     case CommandKind::Caption:
         return Action::None;
     }
@@ -2103,6 +2546,30 @@ int UIRenderer::BuildQueueSlots(ECS::Simulation& sim, int win_w, int win_h,
     return written;
 }
 
+namespace {
+int g_selection_pages = 1;
+int g_selection_page = 0;
+int g_selection_total = 0;
+}
+
+SDL_Rect UIRenderer::SelectionNavRect(int win_w, int win_h) {
+    const HudLayout& layout = Lay(win_w);
+    if (layout.grid.x <= layout.width / 2) return SDL_Rect{0, 0, 0, 0};
+    const int fh = CurrentFrame().h > 0 ? CurrentFrame().h : 864;
+    const float hs = std::max(1.0f, static_cast<float>(fh) / 864.0f);
+    const int w = std::max(40, static_cast<int>(std::lround(56 * hs)));
+    const int h = std::max(14, static_cast<int>(std::lround(14 * hs)));
+    return SDL_Rect{layout.selection.x + layout.selection.w - w -
+                        static_cast<int>(std::lround(6 * hs)),
+                    layout.selection.y + layout.selection.h + 4, w, h};
+}
+
+void UIRenderer::NextSelectionPage(ECS::Simulation& sim, int win_w, int win_h, int delta) {
+    (void)sim; (void)win_w; (void)win_h;
+    if (g_selection_pages <= 1) return;
+    HudState().selection_page = (HudState().selection_page + delta + g_selection_pages) % g_selection_pages;
+}
+
 int UIRenderer::BuildSelectionCards(ECS::Simulation& sim, int win_w, int win_h,
                                     SelectionCard* out, int max_out) {
     (void)win_h;
@@ -2119,19 +2586,30 @@ int UIRenderer::BuildSelectionCards(ECS::Simulation& sim, int win_w, int win_h,
     const HudLayout& layout = Lay(win_w);
     constexpr int kCard = 40;
     constexpr int kRowPitch = 42;
-    constexpr int kRows = 3;
-    const SDL_Rect& area = layout.selection;
+    SDL_Rect area = layout.selection;
+    // Keep the cards off the parchment's frame.
+    area.x += 6;
+    area.y += 4;
+    area.w = std::max(kCard, area.w - 12);
+    area.h = std::max(kCard, area.h - 8);
+    const int rows_fit = std::clamp((area.h - kCard) / kRowPitch + 1, 1, 3);
     const int per_row_open = std::max(1, (area.w - kCard) / kCard + 1);
-    const int n = std::min(static_cast<int>(selected.size()), max_out);
-    int per_row = per_row_open;
-    if (n > per_row_open * kRows) per_row = (n + kRows - 1) / kRows;
-    const int step = per_row <= per_row_open ? kCard
-                   : std::max(1, (area.w - kCard) / std::max(1, per_row - 1));
+    g_selection_total = static_cast<int>(selected.size());
+    const int visible = std::max(1, per_row_open * rows_fit);
+    g_selection_pages = std::max(1, (static_cast<int>(selected.size()) + visible - 1) / visible);
+    if (HudState().selection_page >= g_selection_pages) HudState().selection_page = g_selection_pages - 1;
+    if (HudState().selection_page < 0) HudState().selection_page = 0;
+    g_selection_page = HudState().selection_page;
+    const int begin = g_selection_page * visible;
+    const int n = std::min({static_cast<int>(selected.size()) - begin, max_out, visible});
+    const int per_row = per_row_open;
+    const int step = kCard;
     for (int i = 0; i < n; ++i) {
         const int col = i % per_row;
         const int row = i / per_row;
-        out[i] = SelectionCard{selected[i], SDL_Rect{area.x + col * step,
-                                                     area.y + row * kRowPitch, kCard, kCard}};
+        out[i] = SelectionCard{selected[static_cast<size_t>(begin + i)],
+                               SDL_Rect{area.x + col * step, area.y + row * kRowPitch,
+                                        kCard, kCard}};
     }
     return n;
 }
@@ -2209,6 +2687,9 @@ namespace {
 // The top bar: the stockpiles and population, the age, and the buttons.
 void DrawTopBar(SDL_Renderer* sdl_r, ECS::Simulation& sim, const HudLayout& layout) {
     auto& registry = sim.GetRegistry();
+    const int frame_h = CurrentFrame().h > 0 ? CurrentFrame().h : 864;
+    const float hs = std::max(1.0f, static_cast<float>(frame_h) / 864.0f);
+    const int bar_font = Text::Scaled(Text::kGeorgia9B, static_cast<int>(std::lround(hs * 100)));
     const ECS::Players::Player* player = ECS::Players::Find(registry, LocalViewer());
 
     // Population: current/supportable, both from the population module that
@@ -2219,6 +2700,28 @@ void DrawTopBar(SDL_Renderer* sdl_r, ECS::Simulation& sim, const HudLayout& layo
     static constexpr Core::ResourceType kOrder[4] = {
         Core::ResourceType::Wood, Core::ResourceType::Food,
         Core::ResourceType::Gold, Core::ResourceType::Stone};
+    // The B bar redraws the four resource icons larger and brighter than the
+    // old HD art, so they stay legible over the dark glass.
+    if (layout.grid.x > layout.width / 2) {
+        // HD top-bar strip: its five resource fields are the source art.
+        SDL_Texture* hd = UiPng(sdl_r, "../assets/extracted_data/ui/hud_top_hd.png");
+        static constexpr SDL_Rect kHdIcon[5] = {
+            {0, 0, 28, 30}, {77, 0, 29, 30}, {154, 0, 27, 30},
+            {231, 0, 27, 30}, {308, 0, 28, 30}};
+        for (int slot = 0; slot < 5; ++slot) {
+            const int icon_px = static_cast<int>(std::lround(20 * hs));
+            const SDL_Rect icon{layout.resource_right[slot] - static_cast<int>(std::lround(62 * hs)),
+                                layout.text_y + 1, icon_px, icon_px};
+            if (hd != nullptr) {
+                SDL_RenderCopy(sdl_r, hd, &kHdIcon[slot], &icon);
+            } else if (slot < 4) {
+                static constexpr int kFallback[4] = {0, 2, 3, 1};
+                DrawIcon(sdl_r, kStatIconSlp, kFallback[slot], icon, 1, 255);
+            } else {
+                DrawIcon(sdl_r, kStatIconSlp, 4, icon, 1, 255);
+            }
+        }
+    }
     for (int slot = 0; slot < 5; ++slot) {
         char text[24];
         if (slot == 4) {
@@ -2227,9 +2730,17 @@ void DrawTopBar(SDL_Renderer* sdl_r, ECS::Simulation& sim, const HudLayout& layo
             std::snprintf(text, sizeof(text), "%d",
                           player != nullptr ? ECS::Players::Stock(*player, kOrder[slot]) : 0);
         }
-        const int w = Text::Width(Text::kGeorgia9B, text);
-        Text::Draw(sdl_r, Text::kGeorgia9B, layout.resource_right[slot] - w, layout.text_y,
-                   text, kWhite);
+        const int w = Text::Width(bar_font, text);
+        if (slot == 4) {
+            SDL_Color colour{240, 238, 230, 255};
+            if (supported > 0 && used >= supported) colour = SDL_Color{246, 96, 82, 255};
+            else if (supported > 0 && supported - used <= 5) colour = SDL_Color{245, 208, 96, 255};
+            Text::DrawShadowed(sdl_r, bar_font, layout.resource_right[slot] - w,
+                               layout.text_y, text, colour, kBlack);
+        } else {
+            Text::Draw(sdl_r, bar_font, layout.resource_right[slot] - w, layout.text_y,
+                       text, kWhite);
+        }
     }
 
     // The age the player is in, by its tech's label, centred between the
@@ -2238,30 +2749,346 @@ void DrawTopBar(SDL_Renderer* sdl_r, ECS::Simulation& sim, const HudLayout& layo
                                              ECS::Techs::Age(registry, LocalViewer()));
     const std::string& age = Core::Rules::TechLabel(age_tech);
     if (!age.empty()) {
-        const int w = Text::Width(Text::kGeorgia9B, age);
-        const int x = (layout.age_left + layout.age_right - w) / 2;
-        Text::DrawShadowed(sdl_r, Text::kGeorgia9B, x, layout.age_y, age, kWhite, kBlack);
+        const int w = Text::Width(bar_font, age);
+        const int frame_w = std::max(220, layout.age_right - layout.age_left);
+        const int x = layout.age_left + (frame_w - w) / 2;
+        const int age_h = static_cast<int>(std::lround(18 * hs));
+        const SDL_Rect frame{layout.age_left, layout.age_y, frame_w, age_h};
+        // Our own recessed socket.
+        SDL_SetRenderDrawColor(sdl_r, 28, 27, 25, 235);
+        SDL_RenderFillRect(sdl_r, &frame);
+        SDL_SetRenderDrawColor(sdl_r, 120, 116, 106, 255);
+        SDL_RenderDrawRect(sdl_r, &frame);
+        SDL_SetRenderDrawColor(sdl_r, 190, 185, 170, 255);
+        const SDL_Rect inner{frame.x + 2, frame.y + 2, frame.w - 4, frame.h - 4};
+        SDL_RenderDrawRect(sdl_r, &inner);
+        // How far the next age's research has come, from the queue that is
+        // researching it.
+        float progress = 0.0f;
+        const int next_age = ECS::Techs::NextAgeTech(registry, LocalViewer());
+        auto queues = registry.view<ECS::Components::ProductionQueue, ECS::Components::Owner>();
+        for (auto e : queues) {
+            if (queues.get<ECS::Components::Owner>(e).player_id != LocalViewer()) continue;
+            const auto& queue = queues.get<ECS::Components::ProductionQueue>(e);
+            if (queue.count <= 0 || !queue.items[0].tech || queue.items[0].id != next_age) continue;
+            const int32_t total = ECS::Production::FrontDuration(registry, e);
+            if (total > 0) progress = std::clamp(static_cast<float>(queue.progress_ms) / total, 0.0f, 1.0f);
+            break;
+        }
+        const SDL_Rect bar{inner.x + 2, inner.y + 2, static_cast<int>((inner.w - 4) * progress),
+                           inner.h - 4};
+        SDL_SetRenderDrawColor(sdl_r, 178, 22, 16, 255);
+        SDL_RenderFillRect(sdl_r, &bar);
+        Text::DrawShadowed(sdl_r, bar_font, x, layout.age_y, age, kWhite, kBlack);
     }
 
     int mx = 0, my = 0;
     bool held = false;
-    Mouse(mx, my, held);
+    float pad_x = 0.0f, pad_y = 0.0f;
+    if (HAL::Touch::SimulatedCursor(pad_x, pad_y)) {
+        mx = static_cast<int>(pad_x); my = static_cast<int>(pad_y);
+    } else {
+        Mouse(mx, my, held);
+    }
     for (int b = 0; b < kBarButtonCount; ++b) {
-        const SDL_Rect r = {layout.bar_button[b].x, layout.bar_button[b].y, 50, 17};
+        const SDL_Rect r = {layout.bar_button[b].x, layout.bar_button[b].y,
+                            static_cast<int>(std::lround(58 * hs)),
+                            static_cast<int>(std::lround(20 * hs))};
         const bool pressed = held && Inside(r, mx, my);
-        DrawFrame(sdl_r, kBarButtonSlp, kBarButtonFrame[b] + (pressed ? 1 : 0), r.x, r.y);
+        if (SDL_Texture* hd = UiPng(sdl_r, "../assets/extracted_data/ui/hud_buttons_hd.png")) {
+            const int frame = kBarButtonFrame[b] + (pressed ? 1 : 0);
+            const SDL_Rect from{frame * 50, 0, 50, 17};
+            SDL_RenderCopy(sdl_r, hd, &from, &r);
+        } else {
+            DrawFrame(sdl_r, kBarButtonSlp, kBarButtonFrame[b] + (pressed ? 1 : 0), r.x, r.y);
+        }
+    }
+
+    // Resource/population hover: the full name and current amount just under
+    // the bar, clear of the age text and buttons.
+    for (int slot = 0; slot < 5; ++slot) {
+        char value[24];
+        const Core::ResourceType res = slot < 4 ? kOrder[slot] : Core::ResourceType::Food;
+        if (slot == 4) std::snprintf(value, sizeof(value), "%d/%d", used, supported);
+        else std::snprintf(value, sizeof(value), "%d",
+                           player != nullptr ? ECS::Players::Stock(*player, res) : 0);
+        const int tw = Text::Width(Text::kGeorgia9B, value);
+        SDL_Rect hit{layout.resource_right[slot] - tw, layout.text_y, tw + 4, 18};
+        if (!Inside(hit, mx, my)) continue;
+        std::string label = slot == 4
+            ? std::string("人口")
+            : Core::ConfigManager::Get().GetResourceName(static_cast<int>(res));
+        std::string text = label + ": " + value;
+        if (slot == 4) {
+            int idle = 0;
+            auto workers = registry.view<ECS::Components::Worker,
+                                         ECS::Components::Owner,
+                                         ECS::Components::Transform>();
+            for (auto e : workers) {
+                if (workers.get<ECS::Components::Owner>(e).player_id != Core::LocalPlayer()) continue;
+                if (workers.get<ECS::Components::Worker>(e).state != Core::UnitState::Idle) continue;
+                if (const auto* path = registry.try_get<ECS::Components::Path>(e);
+                    path != nullptr && path->has_goal) {
+                    continue;
+                }
+                ++idle;
+            }
+            text += "  空闲村民 " + std::to_string(idle);
+        }
+        const int font = Text::kArial8;
+        const int w = Text::Width(font, text) + 16;
+        const int h = 22;
+        const int x = std::clamp(hit.x, 4, std::max(4, layout.width - w - 4));
+        const int y = layout.text_y + 20;
+        SDL_SetRenderDrawColor(sdl_r, 10, 8, 6, 232);
+        const SDL_Rect box{x, y, w, h};
+        SDL_RenderFillRect(sdl_r, &box);
+        SDL_SetRenderDrawColor(sdl_r, 198, 164, 95, 240);
+        SDL_RenderDrawRect(sdl_r, &box);
+        Text::DrawShadowed(sdl_r, font, x + 8, y + 3, text,
+                           SDL_Color{240, 226, 196, 255}, kBlack);
+        break;
+    }
+}
+
+// The mouse-mode button: a small circular AoE-style badge. It shows the
+// world's tap button: bright with a left mouse, dim with a right one.
+void DrawCivSquare(SDL_Renderer* sdl_r, ECS::Simulation& sim, const SDL_Rect& r, bool active) {
+    (void)sim;
+    SDL_SetRenderDrawBlendMode(sdl_r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(sdl_r, active ? 26 : 10, active ? 30 : 14, active ? 34 : 18, 238);
+    SDL_RenderFillRect(sdl_r, &r);
+    SDL_SetRenderDrawColor(sdl_r, active ? 244 : 150, active ? 205 : 122, active ? 92 : 74, 255);
+    SDL_RenderDrawRect(sdl_r, &r);
+    const SDL_Rect in{r.x + 2, r.y + 2, r.w - 4, r.h - 4};
+    SDL_SetRenderDrawColor(sdl_r, 54, 44, 28, 255);
+    SDL_RenderDrawRect(sdl_r, &in);
+    SDL_SetRenderDrawColor(sdl_r, 255, 238, 190, active ? 42 : 22);
+    SDL_RenderDrawLine(sdl_r, in.x, in.y, in.x + in.w - 1, in.y);
+}
+
+void DrawMouseModeButton(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win_h) {
+    if (!Core::Profile::Current().show_side_buttons) return;
+    const SDL_Rect r = MouseModeButtonRectImpl(win_w, win_h);
+    DrawCivSquare(sdl_r, sim, r, Core::InputManager::Get().AttackMoveMode() ||
+                                   HAL::Touch::WorldButton() == SDL_BUTTON_LEFT);
+    // A sheet of parchment with a quill across it.
+    const int inset = std::max(8, r.w / 5);
+    const SDL_Rect page{r.x + inset, r.y + inset + 2, r.w - inset * 2, r.h - inset * 2 - 4};
+    SDL_SetRenderDrawColor(sdl_r, 226, 205, 158, 245);
+    SDL_RenderFillRect(sdl_r, &page);
+    SDL_SetRenderDrawColor(sdl_r, 112, 82, 42, 255);
+    SDL_RenderDrawRect(sdl_r, &page);
+    for (int i = 1; i <= 3; ++i) {
+        const int y = page.y + page.h * i / 4;
+        SDL_RenderDrawLine(sdl_r, page.x + 5, y, page.x + page.w - 7, y);
+    }
+    // The quill: a dark shaft with a pale feather, from lower left to upper right.
+    SDL_SetRenderDrawColor(sdl_r, 55, 38, 20, 255);
+    SDL_RenderDrawLine(sdl_r, page.x + 6, page.y + page.h - 5,
+                       page.x + page.w - 6, page.y + 4);
+    SDL_SetRenderDrawColor(sdl_r, 248, 244, 228, 255);
+    SDL_RenderDrawLine(sdl_r, page.x + 12, page.y + page.h - 12,
+                       page.x + page.w - 12, page.y + 10);
+}
+
+void DrawShiftButton(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win_h) {
+    if (!Core::Profile::Current().show_side_buttons) return;
+    const SDL_Rect r = ShiftButtonRectImpl(win_w, win_h);
+    const bool active = HAL::Touch::ShiftHeld();
+    DrawCivSquare(sdl_r, sim, r, active);
+    // Two overlapping houses from the official house icon.
+    const Core::Rules::UnitRules* house =
+        ECS::Players::UnitOf(sim.GetRegistry(), LocalViewer(), 70);
+    const uint32_t sheet = IconSheetFor(70);
+    if (house != nullptr) {
+        const int s = std::max(16, r.w / 2);
+        const SDL_Rect a{r.x + r.w / 8, r.y + r.h / 4, s, s};
+        const SDL_Rect b{r.x + r.w / 2 - 2, r.y + r.h / 2 - 4, s, s};
+        DrawIcon(sdl_r, sheet, house->icon, a, LocalViewer(), active ? 255 : 170);
+        DrawIcon(sdl_r, sheet, house->icon, b, LocalViewer(), active ? 255 : 170);
     }
 }
 
 // The command grid, in the left block: each button its icon in a bevel,
 // pressed while the mouse holds it.
+bool PortraitFrameUsable(uint32_t sheet, int frame);
+bool DrawSpritePortrait(SDL_Renderer* sdl_r, int unit_id, const SDL_Rect& dst, int player);
+
+SDL_Texture* CommandSheetTexture(SDL_Renderer* sdl_r) {
+    static SDL_Texture* texture = nullptr;
+    if (texture == nullptr) {
+        SDL_RWops* rw = SDL_RWFromFile("ui/command_sheet.png", "rb");
+        if (rw != nullptr) {
+            const Sint64 size = SDL_RWsize(rw);
+            std::vector<unsigned char> bytes(static_cast<size_t>(std::max<Sint64>(0, size)));
+            if (!bytes.empty() && SDL_RWread(rw, bytes.data(), 1, bytes.size()) == bytes.size()) {
+                int w = 0, h = 0, c = 0;
+                unsigned char* px = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()),
+                                                          &w, &h, &c, 4);
+                if (px != nullptr) {
+                    SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormatFrom(
+                        px, w, h, 32, w * 4, SDL_PIXELFORMAT_ABGR8888);
+                    if (surface != nullptr) texture = SDL_CreateTextureFromSurface(sdl_r, surface);
+                    if (surface != nullptr) SDL_FreeSurface(surface);
+                    stbi_image_free(px);
+                }
+            }
+            SDL_RWclose(rw);
+        }
+    }
+    return texture;
+}
+
 void DrawCommandPanel(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win_h) {
-    UIRenderer::Command commands[UIRenderer::kCommandSlots];
+    const HudLayout& sheet_layout = Lay(win_w);
+    {
+        static SDL_Texture* icon_atlas = nullptr;
+        if (icon_atlas == nullptr) {
+            SDL_RWops* rw = SDL_RWFromFile("ui/command_icons.png", "rb");
+            if (rw != nullptr) {
+                const Sint64 size = SDL_RWsize(rw);
+                std::vector<unsigned char> bytes(static_cast<size_t>(std::max<Sint64>(0, size)));
+                if (!bytes.empty() && SDL_RWread(rw, bytes.data(), 1, bytes.size()) == bytes.size()) {
+                    int w = 0, h = 0, c = 0;
+                    unsigned char* px = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()),
+                                                              &w, &h, &c, 4);
+                    if (px != nullptr) {
+                        SDL_Surface* surface = SDL_CreateRGBSurfaceWithFormatFrom(
+                            px, w, h, 32, w * 4, SDL_PIXELFORMAT_ABGR8888);
+                        if (surface != nullptr) icon_atlas = SDL_CreateTextureFromSurface(sdl_r, surface);
+                        if (surface != nullptr) SDL_FreeSurface(surface);
+                        stbi_image_free(px);
+                    }
+                }
+                SDL_RWclose(rw);
+            }
+        }
+        UIRenderer::Command sheet_commands[UIRenderer::kCommandSlots]{};
+        const int count = UIRenderer::BuildCommands(sim, win_w, win_h, sheet_commands,
+                                                    UIRenderer::kCommandSlots);
+        Rendering::CommandPanelManager manager;
+        manager.SetGeometry(Rendering::PanelGeometry{10, 38, 64, 0, 64, 64, 64});
+        std::array<Rendering::ActionSlot, Rendering::CommandPanelManager::kSlotCount> slots{};
+        auto icon_for = [](const UIRenderer::Command& cmd) -> int {
+            // The atlas mirrors interfac.drs exactly, so the command's own
+            // sheet and frame are the icon identity.
+            if (cmd.icon_frame >= 0) {
+                if (cmd.icon_slp == 50721) return Rendering::kCommandIconBase + cmd.icon_frame;
+                if (cmd.icon_slp == 50705) return Rendering::kBuildingIconBase + cmd.icon_frame;
+                if (cmd.icon_slp == 50729) return Rendering::kResearchIconBase + cmd.icon_frame;
+                if (cmd.icon_slp == 50730) return Rendering::kUnitIconBase + cmd.icon_frame;
+            }
+            switch (cmd.kind) {
+            case UIRenderer::CommandKind::SwitchPage: return cmd.target_page == Core::ConfigManager::kInterfaceEconomic
+                                                               ? Rendering::kSheetBuildEconomic : Rendering::kSheetBuildMilitary;
+            case UIRenderer::CommandKind::Research:
+                if (cmd.tech_id == 101 || cmd.tech_id == 102 || cmd.tech_id == 103)
+                    return Rendering::kSheetAge;
+                return Rendering::kSheetResearch;
+            case UIRenderer::CommandKind::Produce:
+                return cmd.places_building ? Rendering::kSheetBuild : Rendering::kSheetInfantry;
+            case UIRenderer::CommandKind::Delete: return Rendering::kSheetDelete;
+            case UIRenderer::CommandKind::Stance: return Rendering::kSheetStance;
+            case UIRenderer::CommandKind::Formation:
+            case UIRenderer::CommandKind::Disband: return Rendering::kSheetFormation;
+            case UIRenderer::CommandKind::Stop: return Rendering::kSheetStop;
+            case UIRenderer::CommandKind::CancelOrder: return Rendering::kSheetStop;
+            case UIRenderer::CommandKind::Ungarrison: return Rendering::kSheetUngarrison;
+            case UIRenderer::CommandKind::Garrison: return Rendering::kSheetGarrison;
+            case UIRenderer::CommandKind::GatherPoint:
+            case UIRenderer::CommandKind::RemoveGatherPoint:
+            case UIRenderer::CommandKind::TownBell: return Rendering::kSheetRally;
+            case UIRenderer::CommandKind::Repair: return Rendering::kSheetRepair;
+            case UIRenderer::CommandKind::Convert:
+            case UIRenderer::CommandKind::DropRelic: return Rendering::kSheetMonk;
+            case UIRenderer::CommandKind::Heal: return Rendering::kSheetHeal;
+            case UIRenderer::CommandKind::Patrol:
+            case UIRenderer::CommandKind::Guard:
+            case UIRenderer::CommandKind::Follow: return Rendering::kSheetMove;
+            case UIRenderer::CommandKind::AttackGround: return Rendering::kSheetSiege;
+            case UIRenderer::CommandKind::Buy:
+            case UIRenderer::CommandKind::Sell: return Rendering::kSheetScale;
+            case UIRenderer::CommandKind::LockGate: return cmd.choice == 1 ? Rendering::kSheetGateClosed : Rendering::kSheetGate;
+            case UIRenderer::CommandKind::Pack: return Rendering::kSheetFormation;
+            case UIRenderer::CommandKind::Treason: return Rendering::kSheetEye;
+            case UIRenderer::CommandKind::BackToWork: return Rendering::kSheetGarrison;
+            default: return Rendering::kSheetSpecial;
+            }
+        };
+        for (int i = 0; i < count; ++i) {
+            const UIRenderer::Command& cmd = sheet_commands[i];
+            const int slot = std::clamp(cmd.slot - 1, 0, 14);
+            slots[static_cast<size_t>(slot)].icon_index = icon_for(cmd);
+            const bool needs_resources =
+                cmd.kind == UIRenderer::CommandKind::Produce ||
+                cmd.kind == UIRenderer::CommandKind::Research;
+            slots[static_cast<size_t>(slot)].enabled =
+                cmd.enabled && (!needs_resources || cmd.affordable);
+            if (cmd.kind == UIRenderer::CommandKind::SwitchPage &&
+                cmd.target_page == HudState().page) {
+                slots[static_cast<size_t>(slot)].selected = true;
+            }
+            if (cmd.kind == UIRenderer::CommandKind::Formation &&
+                cmd.choice == static_cast<int>(HudState().formation)) {
+                slots[static_cast<size_t>(slot)].selected = true;
+            }
+            if (cmd.kind == UIRenderer::CommandKind::Stance &&
+                cmd.choice == HudState().stance) {
+                slots[static_cast<size_t>(slot)].selected = true;
+            }
+        }
+        for (int i = 0; i < Rendering::CommandPanelManager::kSlotCount; ++i) {
+            const SDL_FRect fr = CommandSlotRect(i, win_w);
+            const SDL_Rect cell{static_cast<int>(fr.x), static_cast<int>(fr.y),
+                                static_cast<int>(fr.w), static_cast<int>(fr.h)};
+            manager.DrawSlot(sdl_r, icon_atlas, cell, slots[static_cast<size_t>(i)]);
+            if (i < count && sheet_commands[i].hotkey_group >= 0) {
+                const std::string letter = Core::Hotkeys::Letter(
+                    sheet_commands[i].hotkey_group, sheet_commands[i].hotkey_item);
+                if (!letter.empty()) {
+                    const int font = Text::kArial8;
+                    const int lw = Text::Width(font, letter);
+                    Text::DrawShadowed(sdl_r, font,
+                                       cell.x + cell.w - lw - 3, cell.y + cell.h - 12,
+                                       letter, SDL_Color{246, 214, 130, 255}, kBlack);
+                }
+            }
+        }
+        // The cell under the finger gets a gold outline, distinct from the
+        // selected-state double ring.
+        {
+            int mx = 0, my = 0;
+            bool held = false;
+            Mouse(mx, my, held);
+            for (int i = 0; i < count; ++i) {
+                const SDL_FRect& r = sheet_commands[i].rect;
+                if (mx < r.x || my < r.y || mx >= r.x + r.w || my >= r.y + r.h) continue;
+                SDL_SetRenderDrawColor(sdl_r, 244, 210, 120, 255);
+                SDL_Rect hover{static_cast<int>(r.x) + 1, static_cast<int>(r.y) + 1,
+                               static_cast<int>(r.w) - 2, static_cast<int>(r.h) - 2};
+                SDL_RenderDrawRect(sdl_r, &hover);
+                break;
+            }
+        }
+        // The official help box (DrawHelpText) already shows the command's
+        // title, description and price above the command area. A second
+        // tooltip here would overlap it, so this panel draws none.
+        return;        return;
+    }
+    UIRenderer::Command commands[UIRenderer::kCommandSlots]{};
     const int n = UIRenderer::BuildCommands(sim, win_w, win_h, commands,
                                             UIRenderer::kCommandSlots);
     int mx = 0, my = 0;
     bool held = false;
-    Mouse(mx, my, held);
+    float pad_x = 0.0f, pad_y = 0.0f;
+    if (HAL::Touch::SimulatedCursor(pad_x, pad_y)) {
+        mx = static_cast<int>(pad_x); my = static_cast<int>(pad_y);
+    } else {
+        Mouse(mx, my, held);
+    }
+    const int hud_percent = std::max(100, Core::Profile::Current().panel_size);
+    const int command_font = Text::Scaled(Text::kArial8, hud_percent * 125 / 100);
     for (int i = 0; i < n; ++i) {
         const UIRenderer::Command& cmd = commands[i];
         const int x = static_cast<int>(cmd.rect.x);
@@ -2270,14 +3097,25 @@ void DrawCommandPanel(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int 
         // their slot.
         if (cmd.kind == UIRenderer::CommandKind::Caption) {
             const std::string& words = Core::Strings::Get(cmd.caption);
-            Text::DrawShadowed(sdl_r, Text::kArial8, x + (40 - Text::Width(Text::kArial8, words)) / 2,
-                               y + (40 - Text::Height(Text::kArial8)) / 2, words, kWhite, kBlack);
+            const int cw = std::max(16, static_cast<int>(std::lround(cmd.rect.w)));
+            const int ch = std::max(16, static_cast<int>(std::lround(cmd.rect.h)));
+            Text::DrawShadowed(sdl_r, command_font,
+                               x + (cw - Text::Width(command_font, words)) / 2,
+                               y + (ch - Text::Height(command_font)) / 2, words, kWhite, kBlack);
             continue;
         }
         const bool pressed = held && Inside(cmd.rect, mx, my);
-        DrawIcon(sdl_r, cmd.icon_slp, cmd.icon_frame, SDL_Rect{x + 2, y + 2, 36, 36},
-                 LocalViewer(), cmd.enabled ? 255 : 110);
-        Bevel(sdl_r, x, y, 40, 40, pressed);
+        const int cell_w = std::max(16, static_cast<int>(std::lround(cmd.rect.w)));
+        const int cell_h = std::max(16, static_cast<int>(std::lround(cmd.rect.h)));
+        const SDL_Rect icon_rect{x, y, cell_w, cell_h};
+        if (!PortraitFrameUsable(cmd.icon_slp, cmd.icon_frame) &&
+            DrawSpritePortrait(sdl_r, cmd.unit_id, icon_rect, LocalViewer())) {
+            // Expansion unit whose classic command icon is missing or blank.
+        } else {
+            DrawIcon(sdl_r, cmd.icon_slp, cmd.icon_frame, icon_rect, LocalViewer(),
+                     cmd.enabled ? 255 : 110);
+        }
+        Bevel(sdl_r, x, y, cell_w, cell_h, pressed);
         // A number on the button's face -- a Market button's price: white at
         // (3, 2) from the corner, a pixel further while pressed, over black at
         // the four diagonals.
@@ -2287,9 +3125,9 @@ void DrawCommandPanel(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int 
             const int ty = y + 2 + (pressed ? 1 : 0);
             for (const auto& [dx, dy] : {std::pair{-1, -1}, std::pair{-1, 1}, std::pair{1, -1},
                                           std::pair{1, 1}}) {
-                Text::Draw(sdl_r, Text::kArial8, tx + dx, ty + dy, number, kBlack);
+                Text::Draw(sdl_r, command_font, tx + dx, ty + dy, number, kBlack);
             }
-            Text::Draw(sdl_r, Text::kArial8, tx, ty, number, kWhite);
+            Text::Draw(sdl_r, command_font, tx, ty, number, kWhite);
         }
     }
 }
@@ -2306,8 +3144,10 @@ void StatLine(SDL_Renderer* sdl_r, const HudLayout& layout, int row, int icon,
               const std::string& text) {
     DrawFrame(sdl_r, kStatIconSlp, icon, layout.stat_icon.x,
               layout.stat_icon.y + row * layout.stat_pitch);
-    Text::Draw(sdl_r, Text::kArial8, layout.stat_text.x,
-               layout.stat_text.y + row * layout.stat_pitch, text, kBlack);
+    const int font = Text::Scaled(Text::kArial8, HudScalePercent());
+    Text::DrawShadowed(sdl_r, font, layout.stat_text.x,
+                       layout.stat_text.y + row * layout.stat_pitch, text,
+                       SDL_Color{236, 222, 190, 255}, kBlack);
 }
 
 int StatIconFor(Core::ResourceType type) {
@@ -2318,6 +3158,138 @@ int StatIconFor(Core::ResourceType type) {
     case Core::ResourceType::Stone: return kStatStone;
     default: return kStatFood;
     }
+}
+
+
+// A DLC unit's portrait sheet: the unit sheet usually has the frame; some
+// expansion units index the other sheet.
+uint32_t PortraitSheetFor(int unit_id, int frame) {
+    auto& cfg = Core::ConfigManager::Get();
+    const uint32_t first = cfg.UsesBuildingIcons(unit_id) ? cfg.BuildingIconSlp() : cfg.UnitIconSlp();
+    const auto usable = [&](uint32_t sheet) {
+        const auto* atlas = HAL::GraphicCache::Get().GetInterfaceAtlas(sheet);
+        return atlas != nullptr && frame >= 0 && frame < static_cast<int>(atlas->frames.size()) &&
+               atlas->frames[static_cast<size_t>(frame)].rect.w > 0;
+    };
+    if (usable(first)) return first;
+    const uint32_t other = first == cfg.UnitIconSlp() ? cfg.BuildingIconSlp() : cfg.UnitIconSlp();
+    return usable(other) ? other : first;
+}
+
+std::string UnitDisplayName(int unit_id) {
+    auto& cfg = Core::ConfigManager::Get();
+    const std::string named = cfg.GetUnitName(unit_id);
+    const std::string dat = cfg.GetUnitDatName(unit_id);
+    if (!named.empty() && named != dat) return named;
+    static std::unordered_map<int, int> tree_names;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        std::ifstream in("../assets/extracted_data/techtree.json");
+        if (in) {
+            try {
+                nlohmann::json j; in >> j;
+                for (const auto& u : j["units"]) {
+                    const int id = u.value("id", -1);
+                    const int ns = u.value("name_string", -1);
+                    if (id >= 0 && ns >= 0) tree_names[id] = ns;
+                }
+            } catch (...) {}
+        }
+    }
+    if (const auto it = tree_names.find(unit_id); it != tree_names.end()) {
+        std::string text = Core::Strings::Get(it->second + 9000);
+        text.erase(std::remove_if(text.begin(), text.end(),
+                                  [](unsigned char c) { return std::isspace(c) != 0; }), text.end());
+        if (!text.empty()) return text;
+    }
+    return named.empty() ? dat : named;
+}
+
+// True when an interface icon sheet really has this frame.
+bool PortraitFrameUsable(uint32_t sheet, int frame) {
+    if (frame < 0) return false;
+    static std::unordered_map<uint64_t, bool> known;
+    const uint64_t key = (static_cast<uint64_t>(sheet) << 32) | static_cast<uint32_t>(frame);
+    if (const auto it = known.find(key); it != known.end()) return it->second;
+    auto remember = [&](bool usable) { known.emplace(key, usable); return usable; };
+    const auto* atlas = HAL::GraphicCache::Get().GetInterfaceAtlas(sheet);
+    if (atlas == nullptr || static_cast<size_t>(frame) >= atlas->frames.size()) return remember(false);
+    const SDL_Rect& r = atlas->frames[static_cast<size_t>(frame)].rect;
+    if (r.w <= 0 || r.h <= 0) return remember(false);
+    // A blank/transparent frame is not usable even though its rectangle is.
+    if (!atlas->opaque.empty()) {
+        int seen = 0;
+        for (int y = 0; y < r.h; ++y) {
+            for (int x = 0; x < r.w; ++x) {
+                if (!atlas->Covers(frame, x, y)) continue;
+                if (++seen >= 8) return remember(true);
+            }
+        }
+        return remember(false);
+    }
+    return remember(true);
+}
+
+// A fallback portrait for a unit whose icon frame the classic interface sheet
+// does not carry (the HD expansion units): the unit's own idle SLP, first
+// frame, fitted into the portrait square.
+bool DrawSpritePortrait(SDL_Renderer* sdl_r, int unit_id, const SDL_Rect& dst, int player) {
+    auto& cfg = Core::ConfigManager::Get();
+    const auto art = cfg.GetUnitGraphicById(unit_id, "idle_graphic0");
+    if (!art.Valid()) return false;
+    auto& cache = HAL::GraphicCache::Get();
+    const auto* atlas = cache.GetAtlas(static_cast<uint32_t>(art.slp_id));
+    if (atlas == nullptr || atlas->frames.empty()) return false;
+    const HAL::ArtPlace place = cache.Art(static_cast<uint32_t>(art.slp_id), player);
+    const int per = std::max(1, art.frame_count);
+    const size_t count = std::min<size_t>(atlas->frames.size(), static_cast<size_t>(per));
+    for (size_t fi = 0; fi < count; ++fi) {
+        const auto& gf = atlas->frames[fi];
+        if (gf.rect.w <= 0 || gf.rect.h <= 0) continue;
+        if (place.page == nullptr) continue;
+        SDL_Rect src = place.On(gf.rect);
+        // Tighten to the frame's opaque pixels so the portrait is not mostly
+        // transparent margin. The crop is the same every frame, so cache it.
+        if (!atlas->opaque.empty() && gf.rect.w > 0 && gf.rect.h > 0) {
+            static std::unordered_map<uint64_t, SDL_Rect> crops;
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(unit_id)) << 32) |
+                                 (static_cast<uint64_t>(fi) & 0xffffffffu);
+            auto it = crops.find(key);
+            if (it == crops.end()) {
+                const int fw = gf.rect.w, fh = gf.rect.h;
+                int min_x = fw, min_y = fh, max_x = -1, max_y = -1;
+                for (int yy = 0; yy < fh; ++yy) {
+                    for (int xx = 0; xx < fw; ++xx) {
+                        if (!atlas->Covers(static_cast<int>(fi), xx, yy)) continue;
+                        min_x = std::min(min_x, xx); max_x = std::max(max_x, xx);
+                        min_y = std::min(min_y, yy); max_y = std::max(max_y, yy);
+                    }
+                }
+                SDL_Rect crop{0, 0, fw, fh};
+                if (max_x >= min_x && max_y >= min_y) {
+                    const int pad = 2;
+                    min_x = std::max(0, min_x - pad); min_y = std::max(0, min_y - pad);
+                    max_x = std::min(fw - 1, max_x + pad); max_y = std::min(fh - 1, max_y + pad);
+                    crop = {min_x, min_y, max_x - min_x + 1, max_y - min_y + 1};
+                }
+                it = crops.emplace(key, crop).first;
+            }
+            src.x += it->second.x; src.y += it->second.y;
+            src.w = it->second.w; src.h = it->second.h;
+        }
+        // Cover the square: crop the overflow instead of leaving transparent
+        // bars above and below a wide sprite.
+        const float scale = std::max(static_cast<float>(dst.w) / src.w,
+                                     static_cast<float>(dst.h) / src.h);
+        const float fit_w = src.w * scale, fit_h = src.h * scale;
+        SDL_FRect fit{static_cast<float>(dst.x) + (dst.w - fit_w) / 2.0f,
+                      static_cast<float>(dst.y) + (dst.h - fit_h) / 2.0f,
+                      fit_w, fit_h};
+        SDL_RenderCopyF(sdl_r, place.PageOf(gf.rect), &src, &fit);
+        return true;
+    }
+    return false;
 }
 
 // The selected object: its name, its portrait with the hit point bar under it,
@@ -2341,8 +3313,15 @@ void DrawUnitPanel(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win
     const auto* owner_of = registry.try_get<ECS::Components::Owner>(selected);
     const Core::PlayerId owner = owner_of ? owner_of->player_id : Core::PLAYER_GAIA;
     const int slot_id = UIRenderer::PanelUnit(registry, selected);
-    const int unit_id = ECS::Players::ArtOf(registry, owner, slot_id);
+    int unit_id = ECS::Players::ArtOf(registry, owner, slot_id);
     const auto* ui = cfg.GetUnitInterface(unit_id);
+    if (ui == nullptr) {
+        // An expansion unit can have no ArtOf interface of its own; its real
+        // dat id still carries portrait and name.
+        const auto& identity = registry.get<ECS::Components::Identity>(selected);
+        unit_id = identity.unit_id;
+        ui = cfg.GetUnitInterface(unit_id);
+    }
     if (!ui) return;
     // The owner's own numbers where it has them; a map object's from the
     // Gaia table the interface data carries. What technologies add is the
@@ -2354,9 +3333,22 @@ void DrawUnitPanel(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win
         unit_id >= 0 && unit_id < static_cast<int>(base_units.size()) ? &base_units[unit_id]
                                                                       : nullptr;
 
-    const std::string& name = cfg.GetUnitName(unit_id);
+    const auto* debug_name = registry.try_get<ECS::Components::DebugName>(selected);
+    const std::string name = debug_name != nullptr ? debug_name->name : UnitDisplayName(unit_id);
     if (!name.empty()) {
-        Text::Draw(sdl_r, Text::kGeorgia9B, layout.name.x, layout.name.y, name, kBlack);
+        const int name_font = Text::Scaled(
+            Text::kGeorgia9B,
+            std::max(100, Core::Profile::Current().panel_size) * 130 / 100 *
+                HudScalePercent() / 100);
+        // Keep the name beside the portrait, below the panel's top frame, so
+        // every HUD size keeps it clear of the border.
+        const int name_x = layout.portrait.x + static_cast<int>(std::lround(46.0 * HudScalePercent() / 100.0));
+        const int name_y = std::max(layout.selection.y + 6,
+                                    layout.portrait.y + 2);
+        const std::string shown = FitLabel(name_font, name,
+                                           std::max(40, layout.civ.x - name_x - 8));
+        Text::DrawShadowed(sdl_r, name_font, name_x, name_y, shown,
+                           SDL_Color{245, 232, 200, 255}, kBlack);
     }
 
     // The portrait sits a little into the parchment: two rows of its shadow
@@ -2364,18 +3356,31 @@ void DrawUnitPanel(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win
     Fill(sdl_r, layout.portrait.x - 2, layout.portrait.y - 2, 38, 1, kPortraitShadowOuter);
     Fill(sdl_r, layout.portrait.x - 2, layout.portrait.y - 1, 1, 37, kPortraitShadowOuter);
     Fill(sdl_r, layout.portrait.x - 1, layout.portrait.y - 1, 37, 1, kPortraitShadowInner);
-    Fill(sdl_r, layout.portrait.x - 1, layout.portrait.y, 1, 36, kPortraitShadowInner);
-    DrawIcon(sdl_r, IconSheetFor(unit_id), ui->icon,
-             SDL_Rect{layout.portrait.x, layout.portrait.y, 36, 36},
-             owner != Core::PLAYER_GAIA ? owner : LocalViewer(), 255);
+    const int hud_pct = HudScalePercent();
+    const int portrait_px = std::max(24, static_cast<int>(std::lround(36.0 * hud_pct / 100.0)));
+    Fill(sdl_r, layout.portrait.x - 1, layout.portrait.y, 1, portrait_px, kPortraitShadowInner);
+    const SDL_Rect portrait_rect{layout.portrait.x, layout.portrait.y, portrait_px, portrait_px};
+    const int portrait_player = owner != Core::PLAYER_GAIA ? owner : LocalViewer();
+    const uint32_t portrait_sheet = PortraitSheetFor(unit_id, ui->icon);
+    if (!PortraitFrameUsable(portrait_sheet, ui->icon) &&
+        DrawSpritePortrait(sdl_r, unit_id, portrait_rect, portrait_player)) {
+        // Expansion unit without a classic icon frame: its own sprite.
+    } else {
+        DrawIcon(sdl_r, portrait_sheet, ui->icon, portrait_rect, portrait_player, 255);
+    }
 
     int row = 0;
     if (const auto* health = registry.try_get<ECS::Components::Health>(selected)) {
-        HealthBar(sdl_r, layout.portrait.x - 2, layout.portrait.y + 38, 40, 4,
+        HealthBar(sdl_r, layout.portrait.x - 2,
+                  layout.portrait.y + static_cast<int>(std::lround(38.0 * hud_pct / 100.0)),
+                  static_cast<int>(std::lround(40.0 * hud_pct / 100.0)),
+                  std::max(3, static_cast<int>(std::lround(4.0 * hud_pct / 100.0))),
                   health->current_hp, health->max_hp);
         char hp[32];
         std::snprintf(hp, sizeof(hp), "%d/%d", health->current_hp, health->max_hp);
-        Text::Draw(sdl_r, Text::kArial8, layout.hp_text.x, layout.hp_text.y, hp, kBlack);
+        Text::DrawShadowed(sdl_r, Text::Scaled(Text::kArial8, HudScalePercent()),
+                           layout.hp_text.x, layout.hp_text.y, hp,
+                           SDL_Color{230, 230, 220, 255}, kBlack);
 
         // A trebuchet packing or setting up: how far along, first, as
         // "%d%%" (Packing and Unpacking Progress, strings 42022-42023).
@@ -2400,6 +3405,16 @@ void DrawUnitPanel(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win
         const int range = rules ? rules->max_range.ToInt() : ui->range;
         const int base_range = base ? base->max_range.ToInt() : range;
         if (range > 0) StatLine(sdl_r, layout, row++, kStatRange, WithBonus(base_range, range));
+        if (rules != nullptr && rules->speed.ToInt() != 0) {
+            char speed[32];
+            std::snprintf(speed, sizeof(speed), "%.1f", rules->speed.ToFloat());
+            Text::DrawShadowed(sdl_r, Text::Scaled(Text::kArial8, HudScalePercent()),
+                               layout.stat_text.x,
+                               layout.stat_text.y + row * layout.stat_pitch,
+                               std::string("速度 ") + speed,
+                               SDL_Color{236, 222, 190, 255}, kBlack);
+            ++row;
+        }
     }
 
     // What is left in it, for anything that holds a resource: a tree, a gold
@@ -2467,13 +3482,19 @@ void DrawUnitPanel(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win
                 static_cast<int64_t>(queue->progress_ms) * 40 / front_ms));
             Fill(sdl_r, bx, by, 40, 4, kBlack);
             Fill(sdl_r, bx, by, done, 4, kHealthGreen);
+            const int left_s = std::max(0, (front_ms - queue->progress_ms) / 1000);
+            Text::DrawShadowed(sdl_r, Text::kArial8, bx + 44, by - 3,
+                               std::to_string(left_s) + "s",
+                               SDL_Color{236, 222, 190, 255}, kBlack);
         }
         const std::string& doing = Core::Strings::Get(
             queue->items[0].tech ? kStringResearching : kStringCreating);
-        Text::Draw(sdl_r, Text::kArial8, bx, by + 6, doing, kBlack);
+        Text::DrawShadowed(sdl_r, Text::kArial8, bx, by + 6, doing,
+                           SDL_Color{236, 222, 190, 255}, kBlack);
         if (queue->housed) {
-            Text::Draw(sdl_r, Text::kArial8, bx, by + 6 + Text::Height(Text::kArial8),
-                       Core::Strings::Get(kStringNeedHouses), kBlack);
+            Text::DrawShadowed(sdl_r, Text::kArial8, bx, by + 6 + Text::Height(Text::kArial8),
+                               Core::Strings::Get(kStringNeedHouses),
+                               SDL_Color{235, 110, 96, 255}, kBlack);
         }
         return;   // the queue takes the place of the owner's name
     }
@@ -2484,17 +3505,20 @@ void DrawUnitPanel(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win
     if (owner_of != nullptr && owner != Core::PLAYER_GAIA) {
         const ECS::Players::Player* who = ECS::Players::Find(registry, owner);
         const int civ = who != nullptr ? who->civ : 1;
-        Text::Draw(sdl_r, Text::kGeorgia9B, layout.civ.x, layout.civ.y,
-                   Core::Strings::Get(kCivNameBase + civ), kBlack);
-        Text::Draw(sdl_r, Text::kGeorgia9B, layout.civ.x, layout.civ.y + layout.civ_pitch,
-                   PlayerName(registry, owner), kBlack);
+        Text::DrawShadowed(sdl_r, Text::kGeorgia9B, layout.civ.x, layout.civ.y,
+                           Core::Strings::Get(Core::CivNameId(civ)),
+                           SDL_Color{236, 222, 190, 255}, kBlack);
+        Text::DrawShadowed(sdl_r, Text::kGeorgia9B, layout.civ.x, layout.civ.y + layout.civ_pitch,
+                           PlayerName(registry, owner),
+                           SDL_Color{236, 222, 190, 255}, kBlack);
         if (owner != LocalViewer()) {
             const ECS::Players::Player* me = ECS::Players::Find(registry, LocalViewer());
             const bool ally = me != nullptr && who != nullptr && me->team != 0 &&
                               me->team == who->team;
-            Text::Draw(sdl_r, Text::kGeorgia9B, layout.civ.x,
-                       layout.civ.y + 2 * layout.civ_pitch,
-                       Core::Strings::Get(ally ? kStringAlly : kStringEnemy), kBlack);
+            Text::DrawShadowed(sdl_r, Text::kGeorgia9B, layout.civ.x,
+                               layout.civ.y + 2 * layout.civ_pitch,
+                               Core::Strings::Get(ally ? kStringAlly : kStringEnemy),
+                               SDL_Color{236, 222, 190, 255}, kBlack);
         }
     }
 }
@@ -2505,6 +3529,27 @@ void DrawSelectionCards(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, in
     UIRenderer::SelectionCard cards[UIRenderer::kMaxSelectionCards];
     const int n = UIRenderer::BuildSelectionCards(sim, win_w, win_h, cards,
                                                   UIRenderer::kMaxSelectionCards);
+    if (g_selection_pages > 1) {
+        const SDL_Rect nav = UIRenderer::SelectionNavRect(win_w, win_h);
+        SDL_SetRenderDrawColor(sdl_r, 8, 12, 16, 230);
+        SDL_RenderFillRect(sdl_r, &nav);
+        SDL_SetRenderDrawColor(sdl_r, 198, 164, 95, 200);
+        SDL_RenderDrawRect(sdl_r, &nav);
+        const std::string page = "< " + std::to_string(g_selection_page + 1) + "/" +
+                                 std::to_string(g_selection_pages) + " >";
+        Text::DrawShadowed(sdl_r, Text::kArial8, nav.x + 3, nav.y + 1, page,
+                           SDL_Color{240, 222, 180, 255}, kBlack);
+    }
+    if (g_selection_total >= 2) {
+        const HudLayout& layout = Lay(win_w);
+        const std::string count = "×" + std::to_string(g_selection_total);
+        const int font = Text::kArial8;
+        const int w = Text::Width(font, count);
+        const int x = layout.selection.x + layout.selection.w - w - 8;
+        const int y = layout.selection.y + layout.selection.h - 12;
+        Text::DrawShadowed(sdl_r, font, x, y, count,
+                           SDL_Color{244, 210, 120, 255}, kBlack);
+    }
     auto& registry = sim.GetRegistry();
     auto& cfg = Core::ConfigManager::Get();
     // Right to left, so where cards overlap the one further left is on top.
@@ -2514,14 +3559,25 @@ void DrawSelectionCards(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, in
         const auto* owner_of = registry.try_get<ECS::Components::Owner>(card.unit);
         const Core::PlayerId owner = owner_of ? owner_of->player_id : LocalViewer();
         const int slot_id = ECS::Villagers::DisplayUnit(registry, card.unit);
-        const int unit_id = ECS::Players::ArtOf(registry, owner, slot_id);
+        int unit_id = ECS::Players::ArtOf(registry, owner, slot_id);
         const auto* ui = cfg.GetUnitInterface(unit_id);
+        if (ui == nullptr) {
+            const auto& identity = registry.get<ECS::Components::Identity>(card.unit);
+            unit_id = identity.unit_id;
+            ui = cfg.GetUnitInterface(unit_id);
+        }
         const SDL_Rect& r = card.rect;
         // The icon at its own size, its hit points over its bottom two rows.
         Fill(sdl_r, r.x + 2, r.y + 2, r.w - 4, r.h - 4, kBlack);
         if (ui) {
-            DrawIcon(sdl_r, IconSheetFor(unit_id), ui->icon,
-                     SDL_Rect{r.x + 2, r.y + 2, r.w - 4, r.h - 4}, owner, 255);
+            const SDL_Rect card{r.x + 2, r.y + 2, r.w - 4, r.h - 4};
+            const uint32_t sheet = PortraitSheetFor(unit_id, ui->icon);
+            if (!PortraitFrameUsable(sheet, ui->icon) &&
+                DrawSpritePortrait(sdl_r, unit_id, card, owner)) {
+                // Expansion unit: its own sprite.
+            } else {
+                DrawIcon(sdl_r, sheet, ui->icon, card, owner, 255);
+            }
         }
         if (const auto* health = registry.try_get<ECS::Components::Health>(card.unit)) {
             HealthBar(sdl_r, r.x + 2, r.y + r.h - 4, r.w - 4, 2, health->current_hp,
@@ -2588,24 +3644,48 @@ std::string UIRenderer::CommandHelp(ECS::Simulation& sim, const Command& command
 }
 
 SDL_Rect UIRenderer::HelpBox(int lines, int win_w, int win_h) {
-    const HudSpace panel = PanelSpace(win_w, win_h);
+    const UIRenderer::HudSpace panel = UIRenderer::PanelSpace(win_w, win_h);
     const HudLayout& layout = Lay(panel.w);
+    const int inset_x = static_cast<int>(std::lround(kHelpInsetX * panel.scale));
+    const int inset_y = static_cast<int>(std::lround(kHelpInsetY * panel.scale));
+    const int high = lines * static_cast<int>(std::lround(kHelpLinePitch * panel.scale)) + 2 * inset_y;
+    if (layout.grid.x > layout.width / 2) {
+        // The B HUD's help box is exactly the width of the 5x3 command grid
+        // and starts on the same left edge, so it reads as part of that panel.
+        const int hs = std::max(100, static_cast<int>(std::lround(
+            100.0 * (CurrentFrame().h > 0 ? CurrentFrame().h : 864) / 864.0)));
+        const int cell = std::max(32, (static_cast<int>(std::lround(
+            panel.FrameY(static_cast<float>(CurrentFrame().h > 0 ? CurrentFrame().h : 864)))) -
+            static_cast<int>(std::lround(panel.FrameY(static_cast<float>(layout.panel_top))))) / 3);
+        const int box_w = std::min(static_cast<int>(std::lround(5.0 * cell)),
+                                   win_w - 24);
+        (void)hs;
+        const int grid_x = static_cast<int>(std::lround(layout.grid.x * panel.scale));
+        const int x = std::clamp(grid_x, 12, std::max(12, win_w - box_w - 12));
+        const int bottom = static_cast<int>(std::lround(panel.FrameY(static_cast<float>(layout.panel_top)))) - 6;
+        (void)inset_x;
+        return {x, std::max(0, bottom - high), box_w, high};
+    }
     const int bottom =
         static_cast<int>(std::lround(panel.FrameY(static_cast<float>(layout.help.y + layout.help.h))));
-    const int high = lines * static_cast<int>(std::lround(kHelpLinePitch * panel.scale)) +
-                     2 * static_cast<int>(std::lround(kHelpInsetY * panel.scale));
     return {static_cast<int>(std::lround(layout.help.x * panel.scale)), bottom - high,
             static_cast<int>(std::lround(layout.help.w * panel.scale)), high};
 }
 
+static bool g_help_enabled = true;
+static bool g_hud_hidden = false;
+void UIRenderer::SetHelpEnabled(bool enabled) { g_help_enabled = enabled; }
+void UIRenderer::SetHudHidden(bool hidden) { g_hud_hidden = hidden; }
+
 void UIRenderer::DrawHelpText(ECS::Simulation& sim, SDL_Renderer* sdl_r, int win_w, int win_h) {
+    if (!g_help_enabled) return;
     Hud& hud = HudState();
     int fx = 0, fy = 0;
     bool held = false;
     Mouse(fx, fy, held);
     // The cursor in each part of the interface's terms, at their sizes.
     const HudSpace top = TopSpace(win_w, win_h);
-    const HudSpace panel = PanelSpace(win_w, win_h);
+    const UIRenderer::HudSpace panel = UIRenderer::PanelSpace(win_w, win_h);
     int tx = 0, ty = 0, mx = 0, my = 0;
     top.ToSpace(fx, fy, tx, ty);
     panel.ToSpace(fx, fy, mx, my);
@@ -2613,10 +3693,46 @@ void UIRenderer::DrawHelpText(ECS::Simulation& sim, SDL_Renderer* sdl_r, int win
     // What the help says: the button under the cursor, or else what a
     // right-click would do in the world.
     std::string text;
-    Command commands[kCommandSlots];
-    const int n = BuildCommands(sim, panel.w, win_h, commands, kCommandSlots);
-    if (const Command* hovered = HoveredCommand(commands, n, mx, my)) {
+    Command commands[kCommandSlots]{};
+    const HudLayout& help_layout = Lay(panel.w);
+    int n = 0;
+    // Rebuilding every command is the expensive part of this function; it is
+    // only needed when the pointer is actually over the command grid.
+    if (mx >= help_layout.grid.x - 10 && my >= help_layout.panel_top - 4) {
+        n = BuildCommands(sim, panel.w, win_h, commands, kCommandSlots);
+    }
+    const Command* hovered = HoveredCommand(commands, n, mx, my);
+    const uint32_t now = SDL_GetTicks();
+    static Command pinned{};
+    static bool has_pin = false;
+    static uint32_t pin_until = 0;
+    static uint32_t press_since = 0;
+    static int press_index = -1;
+    if (held) {
+        const int index = hovered != nullptr ? static_cast<int>(hovered - commands) : -1;
+        if (index >= 0) {
+            if (index != press_index) {
+                press_index = index;
+                press_since = now;
+            }
+            if (now - press_since >= 450) {
+                pinned = *hovered;
+                has_pin = true;
+                pin_until = now + 5000;
+            }
+        } else {
+            press_index = -1;
+        }
+    }
+    if (hovered != nullptr) {
         text = CommandHelp(sim, *hovered);
+    } else if (has_pin && static_cast<int32_t>(pin_until - now) > 0) {
+        text = CommandHelp(sim, pinned);
+    } else if (has_pin) {
+        has_pin = false;
+    }
+    if (hovered != nullptr) {
+        // Already resolved above.
     } else if (const int bar = BarButtonAt(top.w, tx, ty); bar >= 0) {
         static const int kBarHelp[kBarButtonCount] = {4945, 41101, 4913, 4914, 4915};
         text = Core::Strings::Get(kBarHelp[bar]);
@@ -2632,6 +3748,10 @@ void UIRenderer::DrawHelpText(ECS::Simulation& sim, SDL_Renderer* sdl_r, int win
         case kEconomicMode: text = Core::Strings::Get(41053); break;
         default: break;
         }
+    } else if (hud.page == Core::ConfigManager::kInterfaceEconomic) {
+        text = Core::Strings::Get(41061);
+    } else if (hud.page == Core::ConfigManager::kInterfaceMilitary) {
+        text = Core::Strings::Get(41062);
     } else if (hud.world_hint >= 0) {
         text = Core::Strings::Get(hud.world_hint);
     }
@@ -2641,15 +3761,19 @@ void UIRenderer::DrawHelpText(ECS::Simulation& sim, SDL_Renderer* sdl_r, int win
     // In its box over the map just above the panel, the map darkened through
     // it: white with a shadow, from the box's top down, wrapped to its width,
     // all at the panel's size.
-    const int font = Text::Scaled(Text::kGeorgia9, static_cast<int>(std::lround(panel.scale * 100.0f)));
-    const int inset_x = static_cast<int>(std::lround(kHelpInsetX * panel.scale));
-    const int inset_y = static_cast<int>(std::lround(kHelpInsetY * panel.scale));
+    const int hud_pct = HudScalePercent();
+    const int font = Text::Scaled(Text::kGeorgia9,
+                                  static_cast<int>(std::lround(panel.scale * hud_pct)));
+    const int inset_x = static_cast<int>(std::lround(kHelpInsetX * panel.scale * hud_pct / 100.0));
+    const int inset_y = static_cast<int>(std::lround(kHelpInsetY * panel.scale * hud_pct / 100.0));
     std::vector<std::vector<Run>> lines;
     LayoutRich(text, font, HelpBox(0, win_w, win_h).w - 2 * inset_x, lines);
     while (!lines.empty() && lines.back().empty()) lines.pop_back();
     const SDL_Rect box = HelpBox(static_cast<int>(lines.size()), win_w, win_h);
-    const int line_h = static_cast<int>(std::lround(kHelpLinePitch * panel.scale));
-    Darken(sdl_r, box);
+    const int line_h = static_cast<int>(std::lround(kHelpLinePitch * panel.scale * hud_pct / 100.0));
+    SDL_SetRenderDrawBlendMode(sdl_r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(sdl_r, 12, 10, 8, 225);
+    SDL_RenderFillRect(sdl_r, &box);
     int y = box.y + inset_y;
     for (const auto& line : lines) {
         int x = box.x + inset_x;
@@ -2674,7 +3798,54 @@ void DrawArtPart(SDL_Renderer* sdl_r, ECS::Simulation& sim, int w, int h, bool b
     const HAL::GraphicAtlas* atlas =
         HAL::GraphicCache::Get().GetInterfaceAtlas(HudArt(layout, LocalCiv(sim.GetRegistry())));
     if (atlas == nullptr || atlas->base == nullptr || atlas->frames.empty()) return;
+    SDL_SetTextureColorMod(atlas->base, 64, 78, 92);
+    SDL_SetTextureAlphaMod(atlas->base, 218);
     const SDL_Rect& src = atlas->frames[0].rect;
+    if (!bar) {
+        SDL_SetTextureColorMod(atlas->base, 255, 255, 255);
+        SDL_SetTextureAlphaMod(atlas->base, 255);
+        return;
+    }
+    if (false) {
+        // DE-style separated panels: the command/card sheet on the left and a
+        // small minimap sheet on the right, with the world showing between.
+        const int panel_h = h - base.panel_top;
+        const int right_x = base.minimap.x - 70;
+        const int gap = 40;
+        const int left_w = right_x - gap;
+        const int split_x = 414;
+        const SDL_Rect command_from{src.x, src.y + 593, 295, 175};
+        const SDL_Rect command_to{0, base.panel_top, split_x, panel_h};
+        SDL_RenderCopy(sdl_r, atlas->base, &command_from, &command_to);
+        const SDL_Rect unit_from{src.x + 295, src.y + 593, 375, 175};
+        const SDL_Rect unit_to{split_x, base.panel_top, left_w - split_x, panel_h};
+        SDL_RenderCopy(sdl_r, atlas->base, &unit_from, &unit_to);
+        // Finish the left panel's right edge with the command/unit boundary
+        // material, mirrored horizontally so the two ends match.
+        constexpr int border_w = 30;
+        if (left_w > border_w) {
+            const SDL_Rect edge_from{src.x + 295 - border_w, src.y + 593, border_w, 175};
+            const SDL_Rect edge_to{left_w - border_w, base.panel_top, border_w, panel_h};
+            SDL_RenderCopyEx(sdl_r, atlas->base, &edge_from, &edge_to, 0.0, nullptr,
+                             SDL_FLIP_HORIZONTAL);
+            SDL_SetRenderDrawColor(sdl_r, 38, 28, 14, 210);
+            const SDL_Rect line{left_w - 2, base.panel_top, 2, panel_h};
+            SDL_RenderFillRect(sdl_r, &line);
+        }
+        // The thin top-edge strip reconnects the left panel to the minimap.
+        const HudLayout& actual = Lay(w);
+        const int bridge_x = left_w;
+        const int bridge_w = (actual.minimap.x - 30) - bridge_x;
+        if (bridge_w > 0) {
+            const SDL_Rect bridge_from{src.x, src.y + 593, 670, 18};
+            const SDL_Rect bridge_to{bridge_x, h - 18, bridge_w, 18};
+            SDL_RenderCopy(sdl_r, atlas->base, &bridge_from, &bridge_to);
+        }
+        // The minimap is drawn with its own small wooden frame elsewhere.
+        SDL_SetTextureColorMod(atlas->base, 255, 255, 255);
+        SDL_SetTextureAlphaMod(atlas->base, 255);
+        return;
+    }
     const int split = HudSplit(base);
     const int top = bar ? 0 : split;
     const int rows = bar ? split : src.h - split;
@@ -2693,6 +3864,8 @@ void DrawArtPart(SDL_Renderer* sdl_r, ECS::Simulation& sim, int w, int h, bool b
         const SDL_Rect to = {cut + x, band.y, piece, band.h};
         SDL_RenderCopy(sdl_r, atlas->base, &from, &to);
     }
+    SDL_SetTextureColorMod(atlas->base, 255, 255, 255);
+    SDL_SetTextureAlphaMod(atlas->base, 255);
 }
 
 // A part of the interface, drawn by `draw` in its own terms: straight into the
@@ -2745,12 +3918,405 @@ void DrawPart(SDL_Renderer* sdl_r, const UIRenderer::HudSpace& space, int win_w,
 
 } // namespace
 
+
+SDL_Rect UIRenderer::MouseModeButtonRect(int win_w, int win_h) {
+    return MouseModeButtonRectImpl(win_w, win_h);
+}
+SDL_Rect UIRenderer::ShiftButtonRect(int win_w, int win_h) {
+    return ShiftButtonRectImpl(win_w, win_h);
+}
+SDL_Rect UIRenderer::GroupButtonRect(int win_w, int win_h, int group) {
+    return GroupButtonRectImpl(win_w, win_h, group);
+}
+
+namespace {
+
+void DrawGroupButtons(SDL_Renderer* sdl_r, ECS::Simulation& sim, int win_w, int win_h) {
+    if (!Core::Profile::Current().show_groups) return;
+    const auto& registry = sim.GetRegistry();
+    const HudLayout& layout = Lay(win_w);
+    const HAL::GraphicAtlas* atlas = HAL::GraphicCache::Get().GetInterfaceAtlas(
+        HudArt(layout, LocalCiv(registry)));
+    bool lit[9] = {};
+    int counts[9] = {};
+    int selected_counts[9] = {};
+    auto units = registry.view<ECS::Components::Selectable, ECS::Components::Owner>();
+    for (auto e : units) {
+        const auto& sel = units.get<ECS::Components::Selectable>(e);
+        if (units.get<ECS::Components::Owner>(e).player_id != LocalViewer()) continue;
+        if (const auto* health = registry.try_get<ECS::Components::Health>(e);
+            health != nullptr && health->current_hp <= 0) {
+            continue;
+        }
+        if (sel.group >= 1 && sel.group <= 8) {
+            if (sel.is_selected) {
+                lit[sel.group] = true;
+                ++selected_counts[sel.group];
+            }
+            ++counts[sel.group];
+        }
+    }
+    for (int i = 0; i < 8; ++i) {
+        const SDL_Rect r = GroupButtonRectImpl(win_w, win_h, i);
+        SDL_SetRenderDrawColor(sdl_r, 8, 12, 16, 238);
+        SDL_RenderFillRect(sdl_r, &r);
+        SDL_SetRenderDrawColor(sdl_r, 255, 238, 190, 22);
+        SDL_RenderDrawLine(sdl_r, r.x + 2, r.y + 2, r.x + r.w - 3, r.y + 2);
+        SDL_SetRenderDrawColor(sdl_r, lit[i + 1] ? 225 : 150,
+                               lit[i + 1] ? 196 : 135,
+                               lit[i + 1] ? 110 : 85, 255);
+        SDL_RenderDrawRect(sdl_r, &r);
+        const std::string n = std::to_string(i + 1);
+        const int nf = Text::Scaled(Text::kGeorgia10B, HudScalePercent());
+        const int nx = r.x + (r.w - Text::Width(nf, n)) / 2;
+        const int ny = r.y + 3;
+        Text::DrawShadowed(sdl_r, nf, nx, ny, n,
+                           lit[i + 1] ? SDL_Color{255, 240, 190, 255}
+                                      : SDL_Color{245, 232, 205, 255},
+                           SDL_Color{0, 0, 0, 245});
+        const int total = counts[i + 1];
+        const int picked = selected_counts[i + 1];
+        const std::string count = total <= 0 ? ""
+            : (picked > 0 && picked < total
+                   ? std::to_string(picked) + "/" + std::to_string(total)
+                   : std::to_string(total));
+        if (!count.empty()) {
+            const int font = Text::Scaled(Text::kArial8, HudScalePercent());
+            const int cx = r.x + (r.w - Text::Width(font, count)) / 2;
+            const int cy = r.y + r.h - Text::Height(font) - 2;
+            Text::DrawShadowed(sdl_r, font, cx, cy, count,
+                               SDL_Color{255, 235, 180, 255}, SDL_Color{0, 0, 0, 245});
+        }
+    }
+}
+
+} // namespace
+
+void DarkGlass(SDL_Renderer* sdl_r, int w, int h) {
+    const HudLayout& layout = Lay(w);
+    const int top_h = layout.top_bar_h;
+    const int panel_y = layout.panel_top;
+    SDL_SetRenderDrawBlendMode(sdl_r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(sdl_r, 10, 14, 18, 118);
+    const SDL_Rect top{0, 0, w, top_h};
+    const SDL_Rect panel{0, panel_y, w, h - panel_y};
+    SDL_RenderFillRect(sdl_r, &top);
+    SDL_RenderFillRect(sdl_r, &panel);
+    SDL_SetRenderDrawColor(sdl_r, 198, 164, 95, 210);
+    SDL_RenderDrawLine(sdl_r, 0, panel_y, w - 1, panel_y);
+    SDL_RenderDrawLine(sdl_r, 0, h - 1, w - 1, h - 1);
+    SDL_RenderDrawLine(sdl_r, 0, panel_y, 0, h - 1);
+    SDL_RenderDrawLine(sdl_r, w - 1, panel_y, w - 1, h - 1);
+    SDL_SetRenderDrawColor(sdl_r, 198, 164, 95, 150);
+    SDL_RenderDrawLine(sdl_r, 0, top_h, w - 1, top_h);
+}
+
+void BGlass(SDL_Renderer* sdl_r, int w, int h) {
+    const HudLayout& L = Lay(w);
+    const int top = L.panel_top;
+    SDL_SetRenderDrawBlendMode(sdl_r, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(sdl_r, 8, 12, 16, 190);
+    // Two separate glass blocks: minimap/selection on the left, commands on
+    // the right. The group strip's gap stays transparent so the panels read
+    // as separate regions.
+    const int split_left = L.selection.x + L.selection.w + 10;
+    const int split_right = L.grid.x - 10;
+    const SDL_Rect left_panel{0, top, split_left, h - top};
+    const SDL_Rect right_panel{split_right, top, w - split_right, h - top};
+    SDL_RenderFillRect(sdl_r, &left_panel);
+    SDL_RenderFillRect(sdl_r, &right_panel);
+    SDL_SetRenderDrawColor(sdl_r, 198, 164, 95, 195);
+    SDL_RenderDrawLine(sdl_r, 0, h - 1, w - 1, h - 1);
+    // Separators follow the current B panels: minimap | selection | grid.
+    const int x1 = L.selection.x - 10;
+    const int x2 = L.selection.x + L.selection.w + 10;
+    const int x3 = L.grid.x - 10;
+    SDL_SetRenderDrawColor(sdl_r, 198, 164, 95, 190);
+    SDL_RenderDrawLine(sdl_r, x1, top, x1, h - 1);
+    (void)x2;
+    (void)x3;
+    // A slightly deeper well behind the selection card.
+    SDL_SetRenderDrawColor(sdl_r, 4, 7, 10, 110);
+    const SDL_Rect selection_panel{L.selection.x + 2, L.panel_top + 2,
+                                   L.selection.w - 4, h - L.panel_top - 4};
+    SDL_RenderFillRect(sdl_r, &selection_panel);
+    SDL_SetRenderDrawColor(sdl_r, 198, 164, 95, 180);
+    const SDL_Rect selection_frame{L.selection.x, top + 4, L.selection.w, h - top - 10};
+    SDL_RenderDrawRect(sdl_r, &selection_frame);
+}
+
+void DrawBMinimap(ECS::Simulation& sim, Renderer& renderer, SDL_Renderer* sdl_r,
+                  int win_w, int win_h) {
+    const HudLayout& L = Lay(win_w);
+    auto& grid = sim.GetGrid();
+    auto& graphics = HAL::GraphicCache::Get();
+    // A button rail on the left, then the diamond map, both inside the B
+    // panel with a margin on every side.
+    const int well_x = 6;
+    const int well_y = L.panel_top + 8;
+    const int map_w = std::max(40, L.selection.x - well_x - 58);
+    const int map_h = std::max(40, win_h - well_y - 8);
+    const SDL_FRect well{static_cast<float>(well_x), static_cast<float>(well_y),
+                         static_cast<float>(map_w), static_cast<float>(map_h)};
+    // Terrain is static: draw it once into a texture, then copy each frame.
+    static SDL_Texture* terrain_tex = nullptr;
+    static int terrain_w = 0, terrain_h = 0;
+    static uint32_t terrain_game = 0;
+    if (terrain_tex == nullptr || terrain_w != map_w || terrain_h != map_h ||
+        terrain_game != g_game) {
+        if (terrain_tex != nullptr) SDL_DestroyTexture(terrain_tex);
+        terrain_tex = SDL_CreateTexture(sdl_r, SDL_PIXELFORMAT_RGBA8888,
+                                        SDL_TEXTUREACCESS_TARGET, map_w, map_h);
+        if (terrain_tex != nullptr) SDL_SetTextureBlendMode(terrain_tex, SDL_BLENDMODE_NONE);
+        terrain_w = map_w; terrain_h = map_h; terrain_game = g_game;
+        if (terrain_tex != nullptr) {
+            SDL_Texture* prev = SDL_GetRenderTarget(sdl_r);
+            SDL_SetRenderTarget(sdl_r, terrain_tex);
+            SDL_SetRenderDrawColor(sdl_r, 4, 8, 6, 255);
+            SDL_RenderClear(sdl_r);
+            const SDL_FRect local{0.0f, 0.0f, static_cast<float>(map_w),
+                                  static_cast<float>(map_h)};
+            const int step = std::max(1, grid.GetWidth() / 80);
+            for (int y = 0; y < grid.GetHeight(); y += step) {
+                for (int x = 0; x < grid.GetWidth(); x += step) {
+                    const auto& tile = grid.GetTile(x, y);
+                    const auto& art = Core::ConfigManager::Get().GetTerrainArt(tile.terrain);
+                    const float light = Ground::Light(grid, x, y);
+                    const int shade = light > 0.25f ? 0 : light < -0.25f ? 2 : 1;
+                    const HAL::PaletteColor c =
+                        graphics.GetPaletteColor(static_cast<size_t>(art.minimap_shades[shade]));
+                    const SDL_FPoint p = UIRenderer::MinimapProject(
+                        local, static_cast<float>(x), static_cast<float>(y),
+                        grid.GetWidth(), grid.GetHeight());
+                    const float pw = local.w * static_cast<float>(step) / grid.GetWidth();
+                    const float ph = local.h * static_cast<float>(step) / grid.GetHeight();
+                    SDL_SetRenderDrawColor(sdl_r, c.r, c.g, c.b, 255);
+                    const SDL_FRect cell{p.x - pw * 0.5f, p.y, std::max(1.0f, pw),
+                                         std::max(1.0f, ph)};
+                    SDL_RenderFillRectF(sdl_r, &cell);
+                }
+            }
+            SDL_SetRenderTarget(sdl_r, prev);
+        }
+    }
+    if (terrain_tex != nullptr) SDL_RenderCopyF(sdl_r, terrain_tex, nullptr, &well);
+
+    // Fog of war, cached at 5 Hz. If the vision map has no visible tile at
+    // all (not built yet), the fog is skipped rather than blacking the map.
+    {
+        static SDL_Texture* fog_tex = nullptr;
+        static int fog_w = 0, fog_h = 0;
+        static uint32_t fog_drawn = 0, fog_game = 0;
+        const int fw = static_cast<int>(well.w);
+        const int fh = static_cast<int>(well.h);
+        if (fog_tex == nullptr || fog_w != fw || fog_h != fh) {
+            if (fog_tex != nullptr) SDL_DestroyTexture(fog_tex);
+            fog_tex = SDL_CreateTexture(sdl_r, SDL_PIXELFORMAT_RGBA8888,
+                                        SDL_TEXTUREACCESS_TARGET, fw, fh);
+            if (fog_tex != nullptr) SDL_SetTextureBlendMode(fog_tex, SDL_BLENDMODE_BLEND);
+            fog_w = fw; fog_h = fh; fog_drawn = 0;
+        }
+        if (fog_game != g_game) { fog_game = g_game; fog_drawn = 0; }
+        const uint32_t now = SDL_GetTicks();
+        if (fog_tex != nullptr && (fog_drawn == 0 || now - fog_drawn > 200)) {
+            fog_drawn = now == 0 ? 1 : now;
+            SDL_Texture* prev = SDL_GetRenderTarget(sdl_r);
+            SDL_SetRenderTarget(sdl_r, fog_tex);
+            SDL_SetRenderDrawColor(sdl_r, 0, 0, 0, 0);
+            SDL_RenderClear(sdl_r);
+            const ECS::Vision::Map* sight = ECS::Vision::MapOf(sim.GetRegistry());
+            const int step = std::max(1, grid.GetWidth() / 60);
+            const SDL_FRect local{0.0f, 0.0f, well.w, well.h};
+            const float cw = well.w * step / static_cast<float>(grid.GetWidth());
+            const float ch = well.h * step / static_cast<float>(grid.GetHeight());
+            int visible = 0;
+            for (int y = 0; y < grid.GetHeight(); y += step) {
+                for (int x = 0; x < grid.GetWidth(); x += step) {
+                    if (ECS::Vision::Visible(sight, LocalViewer(), x, y)) { ++visible; continue; }
+                    const bool seen = ECS::Vision::Explored(sight, LocalViewer(), x, y);
+                    const SDL_FPoint p = UIRenderer::MinimapProject(
+                        local, static_cast<float>(x), static_cast<float>(y),
+                        grid.GetWidth(), grid.GetHeight());
+                    const SDL_FRect cell{p.x - cw * 0.5f, p.y, std::max(1.0f, cw),
+                                         std::max(1.0f, ch)};
+                    SDL_SetRenderDrawColor(sdl_r, 0, 0, 0, seen ? 112 : 255);
+                    SDL_RenderFillRectF(sdl_r, &cell);
+                }
+            }
+            if (visible == 0) {
+                SDL_SetRenderDrawColor(sdl_r, 0, 0, 0, 0);
+                SDL_RenderClear(sdl_r);
+            }
+            SDL_SetRenderTarget(sdl_r, prev);
+        }
+        if (fog_tex != nullptr) SDL_RenderCopyF(sdl_r, fog_tex, nullptr, &well);
+    }
+
+    // Units and buildings over the terrain: own white, allied green, enemy
+    // red, Gaia grey; a selected one gets a small white outline.
+    {
+        const int mm_mode = HudState().minimap_mode;
+        auto marks = sim.GetRegistry().view<ECS::Components::Transform,
+                                           ECS::Components::Owner>();
+        for (auto e : marks) {
+            if (!ECS::Vision::Shows(sim.GetRegistry(), LocalViewer(), e)) continue;
+            const bool is_building = sim.GetRegistry().all_of<ECS::Components::Building>(e);
+            const bool is_worker = sim.GetRegistry().all_of<ECS::Components::Worker>(e);
+            if (mm_mode == 1 && (is_building || is_worker)) continue;
+            if (mm_mode == 2 && !is_building && !is_worker) continue;
+            const auto& at = marks.get<ECS::Components::Transform>(e).position;
+            const SDL_FPoint p = UIRenderer::MinimapProject(
+                well, at.x.ToFloat(), at.y.ToFloat(), grid.GetWidth(), grid.GetHeight());
+            const int owner = marks.get<ECS::Components::Owner>(e).player_id;
+            // A relic lying on the map is a Gaia unit with a relic name; gold,
+            // larger than a normal Gaia dot.
+            if (owner == Core::PLAYER_GAIA) {
+                const auto* id = sim.GetRegistry().try_get<ECS::Components::Identity>(e);
+                if (id != nullptr) {
+                    const std::string name = Core::ConfigManager::Get().GetUnitName(id->unit_id);
+                    if (name.find("Relic") != std::string::npos ||
+                        name.find("圣物") != std::string::npos) {
+                        SDL_SetRenderDrawColor(sdl_r, 240, 205, 90, 255);
+                        const SDL_Rect relic_dot{static_cast<int>(p.x) - 2,
+                                                 static_cast<int>(p.y) - 2, 5, 5};
+                        SDL_RenderFillRect(sdl_r, &relic_dot);
+                        continue;
+                    }
+                }
+            }
+            SDL_Color colour{170, 170, 170, 255};
+            if (owner == Core::LocalPlayer()) colour = SDL_Color{245, 245, 235, 255};
+            else if (owner == Core::PLAYER_GAIA) colour = SDL_Color{150, 150, 150, 255};
+            else if (ECS::Diplomacy::Allied(sim.GetRegistry(), Core::LocalPlayer(),
+                                            static_cast<Core::PlayerId>(owner))) {
+                colour = SDL_Color{105, 195, 225, 255};
+            } else {
+                colour = SDL_Color{220, 70, 60, 255};
+            }
+            const int dot_size = is_building ? 4 : 3;
+            const SDL_Rect dot{static_cast<int>(p.x) - (dot_size - 1) / 2,
+                               static_cast<int>(p.y) - (dot_size - 1) / 2,
+                               dot_size, dot_size};
+            SDL_SetRenderDrawColor(sdl_r, colour.r, colour.g, colour.b, colour.a);
+            SDL_RenderFillRect(sdl_r, &dot);
+            if (const auto* selectable = sim.GetRegistry().try_get<ECS::Components::Selectable>(e);
+                selectable != nullptr && selectable->is_selected) {
+                SDL_SetRenderDrawColor(sdl_r, 255, 255, 255, 255);
+                const SDL_Rect ring{dot.x - 2, dot.y - 2, 7, 7};
+                SDL_RenderDrawRect(sdl_r, &ring);
+            }
+        }
+    }
+    // Selected production buildings' gather points, as a white X.
+    {
+        auto selected = sim.GetRegistry().view<ECS::Components::Transform,
+                                                ECS::Components::Selectable>();
+        SDL_SetRenderDrawColor(sdl_r, 255, 255, 255, 255);
+        for (auto e : selected) {
+            if (!selected.get<ECS::Components::Selectable>(e).is_selected) continue;
+            const auto* rally = sim.GetRegistry().try_get<ECS::Components::RallyPoint>(e);
+            const auto* id = sim.GetRegistry().try_get<ECS::Components::Identity>(e);
+            if (rally == nullptr || id == nullptr) continue;
+            const auto* info = Core::ConfigManager::Get().GetUnitInterface(id->unit_id);
+            if (info == nullptr || (info->interface_kind != 2 && info->interface_kind != 10)) continue;
+            const SDL_FPoint p = UIRenderer::MinimapProject(
+                well, rally->at.x.ToFloat(), rally->at.y.ToFloat(),
+                grid.GetWidth(), grid.GetHeight());
+            const int x = static_cast<int>(std::floor(p.x));
+            const int y = static_cast<int>(std::floor(p.y));
+            SDL_RenderDrawLine(sdl_r, x - 3, y - 3, x + 3, y + 3);
+            SDL_RenderDrawLine(sdl_r, x - 3, y + 3, x + 3, y - 3);
+        }
+    }
+    Rendering::Signals::DrawOnMinimap(sim, sdl_r, well, LocalViewer());
+
+    SDL_Rect map_border{static_cast<int>(well.x) - 3, static_cast<int>(well.y) - 3,
+                        static_cast<int>(well.w) + 6, static_cast<int>(well.h) + 6};
+    SDL_SetRenderDrawColor(sdl_r, 198, 164, 95, 190);
+    SDL_RenderDrawRect(sdl_r, &map_border);
+    SDL_SetRenderDrawColor(sdl_r, 92, 68, 38, 255);
+    SDL_Rect inner{static_cast<int>(well.x) - 2, static_cast<int>(well.y) - 2,
+                   static_cast<int>(well.w) + 4, static_cast<int>(well.h) + 4};
+    SDL_RenderDrawRect(sdl_r, &inner);
+
+    // The camera's actual footprint, projected like the terrain rather than
+    // a fixed centre square.
+    const SDL_Rect view = UIRenderer::ViewRect(win_w, win_h);
+    const float inv_z = 1.0f / renderer.camera_zoom;
+    const float left = renderer.camera_x + view.x * inv_z;
+    const float top = renderer.camera_y + view.y * inv_z;
+    const float right = left + view.w * inv_z;
+    const float bottom = top + view.h * inv_z;
+    const auto tl = Core::IsometricMath::ScreenToWorld(left, top);
+    const auto tr = Core::IsometricMath::ScreenToWorld(right, top);
+    const auto br = Core::IsometricMath::ScreenToWorld(right, bottom);
+    const auto bl = Core::IsometricMath::ScreenToWorld(left, bottom);
+    const SDL_FPoint corners[4] = {
+        UIRenderer::MinimapProject(well, tl.first, tl.second, grid.GetWidth(), grid.GetHeight()),
+        UIRenderer::MinimapProject(well, tr.first, tr.second, grid.GetWidth(), grid.GetHeight()),
+        UIRenderer::MinimapProject(well, br.first, br.second, grid.GetWidth(), grid.GetHeight()),
+        UIRenderer::MinimapProject(well, bl.first, bl.second, grid.GetWidth(), grid.GetHeight()),
+    };
+    SDL_SetRenderDrawColor(sdl_r, 255, 255, 255, 235);
+    for (int i = 0; i < 4; ++i) {
+        SDL_RenderDrawLineF(sdl_r, corners[i].x, corners[i].y,
+                            corners[(i + 1) % 4].x, corners[(i + 1) % 4].y);
+    }
+
+    for (int slot = 0; slot < 7; ++slot) {
+        const int b = kBMinimapButtons[slot];
+        const SDL_Rect button = BMinimapButtonRect(L, slot);
+        DrawIcon(sdl_r, 50788, Rendering::kMinimapButtonFrame[b],
+                 SDL_Rect{button.x, button.y, button.w, button.h}, 1, 255);
+
+    }
+    HAL::Touch::SetMinimapRect(well_x, well_y, map_w, map_h);
+}
+
 void UIRenderer::DrawInterface(ECS::Simulation& sim, Renderer& renderer, SDL_Renderer* sdl_r,
                                int win_w, int win_h) {
+    if (g_hud_hidden) return;
     SDL_SetRenderDrawBlendMode(sdl_r, SDL_BLENDMODE_BLEND);
-    const HudSpace panel = PanelSpace(win_w, win_h);
+    if (Thor::Dual()) {
+        // The deck owns the interface on the second screen. Clear the
+        // single-screen touch targets so the top screen cannot trigger the
+        // same commands twice through invisible buttons.
+        HAL::Touch::SetUiButtonRect(0, 0, 0, 0);
+        HAL::Touch::SetMinimapRect(0, 0, 0, 0);
+        HAL::Touch::SetWorldGapRect(0, 0, 0, 0);
+        for (int i = 0; i < 8; ++i) HAL::Touch::SetGroupButtonRect(i, 0, 0, 0, 0);
+        return;
+    }
+    const HudLayout& hud_layout = Lay(win_w);
+    const UIRenderer::HudSpace panel = UIRenderer::PanelSpace(win_w, win_h);
+    const HudSpace top = TopSpace(win_w, win_h);
+    HAL::Touch::SetHudBands(hud_layout.top_bar_h, hud_layout.panel_top);
+    const SDL_Rect mode_button = MouseModeButtonRect(win_w, win_h);
+    HAL::Touch::SetUiButtonRect(mode_button.x, mode_button.y, mode_button.w, mode_button.h);
+    const SDL_Rect shift_button = ShiftButtonRect(win_w, win_h);
+    HAL::Touch::SetShiftButtonRect(shift_button.x, shift_button.y, shift_button.w, shift_button.h);
+    for (int i = 0; i < 8; ++i) {
+        const SDL_Rect g = GroupButtonRect(win_w, win_h, i);
+        // The touch target also covers the count square under the group.
+        HAL::Touch::SetGroupButtonRect(i, g.x, g.y,
+                                       Core::Profile::Current().show_groups ? g.w : 0,
+                                       Core::Profile::Current().show_groups ? g.h * 2 + 2 : 0);
+    }
+    // The transparent gap between the split bottom panels is world, except
+    // for the group buttons and their count squares.
+    {
+        // The world shows through the whole strip between the selection
+        // panel and the command panel. Group buttons sit inside it and are
+        // tested first by the touch layer, so they stay buttons.
+        const HudLayout& actual = Lay(win_w);
+        const int gap_x = actual.selection.x + actual.selection.w;
+        const int gap_w = std::max(0, actual.grid.x - gap_x);
+        HAL::Touch::SetWorldGapRect(gap_x, actual.panel_top - 12,
+                                    gap_w, win_h - actual.panel_top + 12);
+    }
     DrawPart(sdl_r, panel, win_w, [&] {
         DrawArtPart(sdl_r, sim, panel.w, win_h, false);
+        BGlass(sdl_r, panel.w, win_h);
         DrawCommandPanel(sdl_r, sim, panel.w, win_h);
         SelectionCard probe[2];
         if (BuildSelectionCards(sim, panel.w, win_h, probe, 2) >= 2) {
@@ -2758,16 +4324,46 @@ void UIRenderer::DrawInterface(ECS::Simulation& sim, Renderer& renderer, SDL_Ren
         } else {
             DrawUnitPanel(sdl_r, sim, panel.w, win_h);
         }
-        DrawMinimap(sim, renderer, sdl_r, panel.w, win_h);
+        DrawBMinimap(sim, renderer, sdl_r, panel.w, win_h);
     });
-    const HudSpace top = TopSpace(win_w, win_h);
+    DrawGroupButtons(sdl_r, sim, win_w, win_h);
+    DrawMouseModeButton(sdl_r, sim, win_w, win_h);
+    DrawShiftButton(sdl_r, sim, win_w, win_h);
     DrawPart(sdl_r, top, win_w, [&] {
-        DrawArtPart(sdl_r, sim, top.w, win_h, true);
         const HudLayout& layout = Lay(top.w);
-        DrawFrame(sdl_r, kFoodIconSlp, 0, layout.food_icon.x, layout.food_icon.y);
-        DrawTopBar(sdl_r, sim, layout);
+        {
+            SDL_SetRenderDrawBlendMode(sdl_r, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(sdl_r, 8, 12, 16, 238);
+            const SDL_Rect bar{0, 0, top.w, layout.top_bar_h};
+            SDL_RenderFillRect(sdl_r, &bar);
+            SDL_SetRenderDrawColor(sdl_r, 198, 164, 95, 195);
+            SDL_RenderDrawLine(sdl_r, 0, layout.top_bar_h - 1,
+                               top.w - 1, layout.top_bar_h - 1);
+        }
+        DrawTopBar(sdl_r, sim, TopAligned(top.w));
     });
     DrawHelpText(sim, sdl_r, win_w, win_h);
+
+    // HD 1280x720 layout probe: the proportions before the real widgets move.
+    constexpr bool kHudProbe = false;
+    if (kHudProbe) {
+        const float sx = static_cast<float>(win_w) / 1280.0f;
+        const float sy = static_cast<float>(win_h) / 720.0f;
+        auto box = [&](int x, int y, int w, int h, Uint8 r, Uint8 g, Uint8 b) {
+            const SDL_Rect rect{static_cast<int>(x * sx), static_cast<int>(y * sy),
+                                static_cast<int>(w * sx), static_cast<int>(h * sy)};
+            SDL_SetRenderDrawBlendMode(sdl_r, SDL_BLENDMODE_BLEND);
+            SDL_SetRenderDrawColor(sdl_r, r, g, b, 70);
+            SDL_RenderFillRect(sdl_r, &rect);
+            SDL_SetRenderDrawColor(sdl_r, r, g, b, 220);
+            SDL_RenderDrawRect(sdl_r, &rect);
+        };
+        box(0, 0, 1280, 48, 220, 170, 70);       // top bar
+        box(0, 560, 1280, 160, 220, 170, 70);    // bottom panel
+        box(12, 570, 300, 140, 90, 160, 220);    // command grid
+        box(320, 568, 360, 145, 90, 200, 120);   // selection card
+        box(1010, 570, 255, 140, 200, 120, 220); // minimap
+    }
 }
 
 void UIRenderer::DrawCursor(ECS::Simulation& sim, Renderer& renderer, SDL_Renderer* sdl_r) {
@@ -2776,7 +4372,12 @@ void UIRenderer::DrawCursor(ECS::Simulation& sim, Renderer& renderer, SDL_Render
     int mx = 0;
     int my = 0;
     bool held = false;
-    Mouse(mx, my, held);
+    float pad_x = 0.0f, pad_y = 0.0f;
+    if (HAL::Touch::SimulatedCursor(pad_x, pad_y)) {
+        mx = static_cast<int>(pad_x); my = static_cast<int>(pad_y);
+    } else {
+        Mouse(mx, my, held);
+    }
 
     // Which cursor: what an order would do here, which the input layer works
     // out as the mouse moves.
@@ -2822,6 +4423,57 @@ void UIRenderer::DrawFPS(SDL_Renderer* sdl_r, int fps, int win_w) {
     const int w = Text::Width(Text::kArial8, text);
     Text::DrawShadowed(sdl_r, Text::kArial8, (win_w - w) / 2, top + 4, text,
                        kWhite, kBlack);
+}
+
+UIRenderer::Inspected UIRenderer::Inspect(ECS::Simulation& sim) {
+    Inspected out;
+    auto& registry = sim.GetRegistry();
+    std::vector<entt::entity> picked;
+    SelectedEntities(registry, picked);
+    out.selected = static_cast<int>(picked.size());
+    const entt::entity selected = InspectedSelection(sim);
+    if (selected == entt::null || !registry.all_of<ECS::Components::Identity>(selected)) return out;
+    const auto* owner_of = registry.try_get<ECS::Components::Owner>(selected);
+    const Core::PlayerId owner = owner_of ? owner_of->player_id : Core::PLAYER_GAIA;
+    const int slot_id = ECS::Villagers::DisplayUnit(registry, selected);
+    const int unit_id = ECS::Players::ArtOf(registry, owner, slot_id);
+    auto& cfg = Core::ConfigManager::Get();
+    const auto* ui = cfg.GetUnitInterface(unit_id);
+    if (ui == nullptr) return out;
+    out.unit_id = unit_id;
+    out.icon_slp = IconSheetFor(unit_id);
+    out.icon_frame = ui->icon;
+    if (const auto* debug_name = registry.try_get<ECS::Components::DebugName>(selected);
+        debug_name != nullptr) {
+        out.name = debug_name->name;
+    } else {
+        out.name = cfg.GetUnitName(unit_id);
+    }
+    if (const auto* health = registry.try_get<ECS::Components::Health>(selected)) {
+        out.hp = health->current_hp;
+        out.max_hp = health->max_hp;
+    }
+    if (const auto* queue = registry.try_get<ECS::Components::ProductionQueue>(selected);
+        queue != nullptr && queue->count > 0 && owner == LocalViewer()) {
+        out.queue_total = ECS::Production::FrontDuration(registry, selected);
+        out.queue_done = queue->progress_ms;
+    }
+    return out;
+}
+
+void UIRenderer::QueueIcon(ECS::Simulation& sim, const QueueSlot& slot, uint32_t& slp, int& frame) {
+    auto& cfg = Core::ConfigManager::Get();
+    slp = 0;
+    frame = -1;
+    if (slot.tech) {
+        if (const auto* tech = Core::Rules::Tech(slot.id)) {
+            slp = cfg.ResearchIconSlp();
+            frame = tech->icon;
+        }
+    } else if (const auto* item = ECS::Players::UnitOf(sim.GetRegistry(), LocalViewer(), slot.id)) {
+        slp = IconSheetFor(slot.id);
+        frame = item->icon;
+    }
 }
 
 } // namespace Rendering

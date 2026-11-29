@@ -115,6 +115,11 @@ const Signature kFacts[] = {
     {"wall-invisible-percentage", {P::Value, P::RelOp, P::Value}, 3},
     {"warboat-count", {P::RelOp, P::Value}, 2},
     {"wood-amount", {P::RelOp, P::Value}, 2},
+    {"up-pending-objects", {P::TypeOp, P::Building, P::RelOp, P::Value}, 4},
+    {"hold-relics"},
+    {"hold-koh-ruin"},
+    {"up-compare-goal", {P::Value, P::RelOp, P::Value}, 3},
+    {"up-remaining-boar-amount", {P::RelOp, P::Value}, 2},
 };
 static_assert(sizeof(kFacts) / sizeof(kFacts[0]) == static_cast<size_t>(Fact::COUNT));
 
@@ -174,6 +179,10 @@ const Signature kActions[] = {
     {"taunt-using-range", {P::Value, P::Value}, 2},
     {"train", {P::Unit}, 1},
     {"tribute-to-player", {P::Player, P::Resource, P::Value}, 3},
+    {"up-jump-rule", {P::Value}, 1},
+    {"up-get-threat-data", {P::Player, P::Player, P::Player, P::Player}, 4},
+    {"up-retask-gatherers", {P::Resource, P::TypeOp, P::Value}, 3},
+    {"up-request-hunters", {P::TypeOp, P::Value}, 2},
 };
 static_assert(sizeof(kActions) / sizeof(kActions[0]) == static_cast<size_t>(Action::COUNT));
 
@@ -225,6 +234,12 @@ const Word kCivs[] = {
     {"teutonic", 4}, {"german", 4},  {"japanese", 5}, {"chinese", 6},  {"byzantine", 7},
     {"persian", 8},  {"saracen", 9}, {"turkish", 10}, {"viking", 11},  {"mongol", 12},
     {"celtic", 13},
+    // The Conquerors' civilisations, in HD's dat; the later ones are in no
+    // dat the engine reads, so a script asking for them is never answered yes.
+    {"spanish", 14}, {"aztec", 15}, {"mayan", 16}, {"hun", 17}, {"korean", 18},
+    {"italian", 99}, {"indian", 99}, {"slavic", 99}, {"magyar", 99}, {"incan", 99},
+    {"berbers", 99}, {"ethiopian", 99}, {"malian", 99}, {"portuguese", 99}, {"burmese", 99},
+    {"khmer", 99}, {"malay", 99}, {"vietnamese", 99},
 };
 
 // Hardest 0 .. easiest 4: the lobby's order, hardest first (LANGUAGE.DLL
@@ -235,7 +250,11 @@ const Word kDifficulties[] = {{"hardest", 0}, {"hard", 1}, {"moderate", 2}, {"ea
 const std::string_view kMapTypeNames[kMapTypes] = {
     "arabia", "archipelago", "baltic", "black-forest", "coastal", "continental", "crater-lake",
     "fortress", "gold-rush", "highland", "islands", "mediterranean", "migration", "rivers",
-    "team-islands", "scenario-map",
+    "team-islands",
+    "scandinavia", "mongolia", "salt-marsh", "yucatan", "arena", "oasis", "ghost-lake", "nomad",
+    "acropolis", "budapest", "cenotes", "city-of-lakes", "golden-pit", "hideout", "hill-fort",
+    "lombardia", "steppe", "valley", "megarandom", "hamburger",
+    "scenario-map",
 };
 
 const Word kMapSizes[] = {{"tiny", 0}, {"small", 1}, {"medium", 2}, {"normal", 3}, {"large", 4},
@@ -326,7 +345,9 @@ const SNEntry kStrategic[] = {
     {"sn-gather-defense-units", 0}, {"sn-maximum-wood-drop-distance", -1},
     {"sn-maximum-food-drop-distance", -1}, {"sn-maximum-hunt-drop-distance", -1},
     {"sn-maximum-fish-boat-drop-distance", -1}, {"sn-maximum-gold-drop-distance", -1},
-    {"sn-maximum-stone-drop-distance", -1},
+    {"sn-maximum-stone-drop-distance", -1}, {"sn-garrison-rams", 0},
+{"sn-minimum-number-hunters", 2}, {"sn-enable-boar-hunting", 1},
+{"sn-target-player-number", -1},
 };
 static_assert(sizeof(kStrategic) / sizeof(kStrategic[0]) == static_cast<size_t>(SN::COUNT));
 
@@ -504,6 +525,64 @@ const ThingRow kThings[] = {
     {M("woad-raider", Un, kWoadRaider, 0), "Woad Raider"},
     {M("elite-woad-raider", Un, kWoadRaider, 1), "Elite Woad Raider"},
     {L("woad-raider-line", Un, kWoadRaider), "Woad Raider"},
+    {U("petard", 440), "Petard"},
+    {M("genitour", Un, std::array<int, kMaxLine>{583, 596, -1, -1, -1}, 0), "Genitour"},
+    {M("elite-genitour", Un, std::array<int, kMaxLine>{583, 596, -1, -1, -1}, 1), "Elite Genitour"},
+    {L("genitour-line", Un, std::array<int, kMaxLine>{583, 596, -1, -1, -1}), "Genitour"},
+    {U("condottiero", 882), "Condottiero"}, {U("villager-hunter", 83), "Villager"},
+    {M("battle-elephant", Un, std::array<int, kMaxLine>{1132, 1134, -1, -1, -1}, 0), "Battle Elephant"},
+    {M("elite-battle-elephant", Un, std::array<int, kMaxLine>{1132, 1134, -1, -1, -1}, 1), "Elite Battle Elephant"},
+    {L("battle-elephant-line", Un, std::array<int, kMaxLine>{1132, 1134, -1, -1, -1}), "Battle Elephant"},
+    {M("elephant-archer", Un, std::array<int, kMaxLine>{873, 875, -1, -1, -1}, 0), "Elephant Archer"},
+    {M("elite-elephant-archer", Un, std::array<int, kMaxLine>{873, 875, -1, -1, -1}, 1), "Elite Elephant Archer"},
+    {U("aram-bai", 1126), "Arambai"}, {U("arambai", 1126), "Arambai"},
+    {U("elite-arambai", 1128), "Elite Arambai"},
+    {L("arambai-line", Un, std::array<int, kMaxLine>{1126, 1128, -1, -1, -1}), "Arambai"},
+    {U("gbeto", 1013), "Gbeto"}, {U("elite-gbeto", 1015), "Elite Gbeto"},
+    {M("genoese-crossbowman", Un, std::array<int, kMaxLine>{866, 868, -1, -1, -1}, 0), "Genoese Crossbowman"},
+    {M("elite-genoese-crossbowman", Un, std::array<int, kMaxLine>{866, 868, -1, -1, -1}, 1), "Elite Genoese Crossbowman"},
+    {M("magyar-huszar", Un, std::array<int, kMaxLine>{869, 871, -1, -1, -1}, 0), "Magyar Huszar"},
+    {M("elite-magyar-huszar", Un, std::array<int, kMaxLine>{869, 871, -1, -1, -1}, 1), "Elite Magyar Huszar"},
+    {M("organ-gun", Un, std::array<int, kMaxLine>{1001, 1003, -1, -1, -1}, 0), "Organ Gun"},
+    {M("elite-organ-gun", Un, std::array<int, kMaxLine>{1001, 1003, -1, -1, -1}, 1), "Elite Organ Gun"},
+    {M("ballista-elephant", Un, std::array<int, kMaxLine>{1120, 1122, -1, -1, -1}, 0), "Ballista Elephant"},
+    {M("elite-ballista-elephant", Un, std::array<int, kMaxLine>{1120, 1122, -1, -1, -1}, 1), "Elite Ballista Elephant"},
+    {L("ballista-elephant-line", Un, std::array<int, kMaxLine>{1120, 1122, -1, -1, -1}), "Ballista Elephant"},
+    {M("heavy-eagle-warrior", Un, std::array<int, kMaxLine>{751, 753, 752, -1, -1}, 2), "Heavy Eagle Warrior"},
+    {U("trebuchet-set", 42), "Trebuchet"}, {U("monk-set", 125), "Monk"},
+    {M("kamayuk", Un, std::array<int, kMaxLine>{879, 881, -1, -1, -1}, 0), "Kamayuk"},
+    {M("elite-kamayuk", Un, std::array<int, kMaxLine>{879, 881, -1, -1, -1}, 1), "Elite Kamayuk"},
+    {M("shotel-warrior", Un, std::array<int, kMaxLine>{1016, 1018, -1, -1, -1}, 0), "Shotel Warrior"},
+    {M("elite-shotel-warrior", Un, std::array<int, kMaxLine>{1016, 1018, -1, -1, -1}, 1), "Elite Shotel Warrior"},
+    {U("live-boar", 48), "Boar"},
+    {M("karambit-warrior", Un, std::array<int, kMaxLine>{1123, 1125, -1, -1, -1}, 0), "Karambit Warrior"},
+    {M("elite-karambit-warrior", Un, std::array<int, kMaxLine>{1123, 1125, -1, -1, -1}, 1), "Elite Karambit Warrior"},
+    {M("boyar", Un, std::array<int, kMaxLine>{876, 878, -1, -1, -1}, 0), "Boyar"},
+    {M("elite-boyar", Un, std::array<int, kMaxLine>{876, 878, -1, -1, -1}, 1), "Elite Boyar"},
+    {M("elite-camel-archer", Un, std::array<int, kMaxLine>{1007, 1009, -1, -1, -1}, 1), "Elite Camel Archer"},
+    {M("camel-archer", Un, std::array<int, kMaxLine>{1007, 1009, -1, -1, -1}, 0), "Camel Archer"},
+    {L("camel-archer-line", Un, std::array<int, kMaxLine>{1007, 1009, -1, -1, -1}), "Camel Archer"},
+    {M("rattan-archer", Un, std::array<int, kMaxLine>{1129, 1131, -1, -1, -1}, 0), "Rattan Archer"},
+    {M("elite-rattan-archer", Un, std::array<int, kMaxLine>{1129, 1131, -1, -1, -1}, 1), "Elite Rattan Archer"},
+    {L("rattan-archer-line", Un, std::array<int, kMaxLine>{1129, 1131, -1, -1, -1}), "Rattan Archer"},
+    {M("turtle-ship", Un, std::array<int, kMaxLine>{831, 832, -1, -1, -1}, 0), "Turtle Ship"},
+    {L("turtle-ship-line", Un, std::array<int, kMaxLine>{831, 832, -1, -1, -1}), "Turtle Ship"},
+    {M("war-wagon", Un, std::array<int, kMaxLine>{827, 829, -1, -1, -1}, 0), "War Wagon"},
+    {M("elite-war-wagon", Un, std::array<int, kMaxLine>{827, 829, -1, -1, -1}, 1), "Elite War Wagon"},
+    {L("war-wagon-line", Un, std::array<int, kMaxLine>{827, 829, -1, -1, -1}), "War Wagon"},
+    {M("conquistador", Un, std::array<int, kMaxLine>{771, 773, -1, -1, -1}, 0), "Conquistador"},
+    {M("elite-conquistador", Un, std::array<int, kMaxLine>{771, 773, -1, -1, -1}, 1), "Elite Conquistador"},
+    {L("conquistador-line", Un, std::array<int, kMaxLine>{771, 773, -1, -1, -1}), "Conquistador"},
+    {M("tarkan", Un, std::array<int, kMaxLine>{755, 886, -1, -1, -1}, 0), "Tarkan"},
+    {M("elite-tarkan", Un, std::array<int, kMaxLine>{755, 886, -1, -1, -1}, 1), "Elite Tarkan"},
+    {L("tarkan-line", Un, std::array<int, kMaxLine>{755, 886, -1, -1, -1}), "Tarkan"},
+    {M("plumed-archer", Un, std::array<int, kMaxLine>{763, 765, -1, -1, -1}, 0), "Plumed Archer"},
+    {M("elite-plumed-archer", Un, std::array<int, kMaxLine>{763, 765, -1, -1, -1}, 1), "Elite Plumed Archer"},
+    {L("plumed-archer-line", Un, std::array<int, kMaxLine>{763, 765, -1, -1, -1}), "Plumed Archer"},
+    {M("eagle-warrior", Un, std::array<int, kMaxLine>{751, 753, 752, -1, -1}, 1), "Eagle Warrior"},
+    {M("elite-eagle-warrior", Un, std::array<int, kMaxLine>{751, 753, 752, -1, -1}, 2), "Elite Eagle Warrior"},
+    {M("eagle-scout", Un, std::array<int, kMaxLine>{751, 753, 752, -1, -1}, 0), "Eagle Scout"},
+    {L("eagle-warrior-line", Un, std::array<int, kMaxLine>{751, 753, 752, -1, -1}), "Eagle Warrior"},
     {U("trebuchet", 42), "Trebuchet"},
     // Dock.
     {M("galley", Un, kGalley, 0), "Galley"},       {M("war-galley", Un, kGalley, 1), "War Galley"},
@@ -547,10 +626,15 @@ const ThingRow kThings[] = {
     {S("my-elite-unique-unit", ThingKind::EliteUniqueUnit), ""},
     {S("my-unique-unit-line", ThingKind::UniqueUnitLine), ""},
     {S("my-unique-unit-upgrade", ThingKind::UniqueUnitUpgrade), ""},
+    {S("my-unique-research", ThingKind::UniqueUnitUpgrade), ""},
     // Ages, as research items.
     {A("dark-age", 0), ""}, {A("feudal-age", 1), ""}, {A("castle-age", 2), ""},
     {A("imperial-age", 3), ""},
     // Research items, by building.
+    {R("ri-caravan", 48), "Caravan"}, {R("ri-halberdier", 429), "Halberdier"},
+    {R("ri-bloodlines", 435), "Bloodlines"}, {R("ri-hussar", 428), "Hussar"},
+    {R("ri-thumb-ring", 437), "Thumb Ring"}, {R("ri-parthian-tactics", 436), "Parthian Tactics"},
+    {R("ri-heresy", 439), "Heresy"},
     {R("ri-arbalest", 237), "Arbalest"},           {R("ri-crossbow", 100), "Crossbow"},
     {R("ri-elite-skirmisher", 98), "Elite Skirmisher"}, {R("ri-hand-cannon", 85), "Hand Cannon"},
     {R("ri-heavy-cavalry-archer", 218), "Heavy Cavalry Archer"},
@@ -737,6 +821,16 @@ bool FindStrategicNumber(std::string_view name, SN& out) {
         out = SN::RequiredForestTiles;
         return true;
     }
+    // The HD scripts name the second/third special-attack slots; the engine
+    // only evaluates the first, so accept them as that slot.
+    if (name == "sn-special-attack-type2" || name == "sn-special-attack-type3") {
+        out = SN::SpecialAttackType1;
+        return true;
+    }
+    if (name == "sn-special-attack-influence2" || name == "sn-special-attack-influence3") {
+        out = SN::SpecialAttackInfluence1;
+        return true;
+    }
     return false;
 }
 
@@ -762,7 +856,8 @@ bool FindAge(std::string_view name, int& out) { return Lookup(kAges, name, out);
 bool FindCiv(std::string_view name, int& out) { return Lookup(kCivs, name, out); }
 bool FindDifficulty(std::string_view name, int& out) { return Lookup(kDifficulties, name, out); }
 bool FindMapSize(std::string_view name, int& out) { return Lookup(kMapSizes, name, out); }
-bool FindResource(std::string_view name, int& out) { return Lookup(kResources, name, out); }
+bool FindResource(std::string_view name, int& out) {
+    if (name == "hunting" || name == "boar-hunting" || name == "live-boar") name = "food"; return Lookup(kResources, name, out); }
 bool FindStance(std::string_view name, int& out) { return Lookup(kStances, name, out); }
 bool FindStartingResources(std::string_view name, int& out) {
     return Lookup(kStartingResources, name, out);
@@ -776,9 +871,19 @@ bool FindVictoryCondition(std::string_view name, int& out) {
 bool FindEventType(std::string_view name, int& out) { return Lookup(kEventTypes, name, out); }
 
 bool FindMapType(std::string_view name, int& out) {
+    if (name == "scandanavia") name = "scandinavia";
     for (int i = 0; i < kMapTypes; ++i) {
         if (kMapTypeNames[i] == name) {
             out = i;
+            return true;
+        }
+    }
+    // The Conquerors' and HD's maps, which HD's scripts name: never the map.
+    static constexpr std::string_view kLaterMaps[] = {
+        "king-of-the-hill", "steppe", "budapest", "valley", "atlantic", "cenotes"};
+    for (std::string_view later : kLaterMaps) {
+        if (later == name) {
+            out = -1;
             return true;
         }
     }

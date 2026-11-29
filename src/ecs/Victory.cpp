@@ -11,6 +11,7 @@
 #include "ecs/Events.h"
 #include "ecs/Mortality.h"
 #include "ecs/Score.h"
+#include "ecs/components/Worker.h"
 #include "ecs/BuildingGeometry.h"
 #include "ecs/Timeline.h"
 #include "ecs/Vision.h"
@@ -313,6 +314,7 @@ void Setup(entt::registry& registry, const Core::GameSetup& setup) {
     state.wonder_id = cfg.GetUnitIdByName("WNDR");
     state.relic_id = cfg.GetUnitIdByName("RELIC");
     state.king_id = cfg.GetUnitIdByName("KINGX");
+    state.hill_id = cfg.GetUnitIdByName("KOH-FLAG");
     // A lobby's time limit or score; a scenario's goal replaces it (SetGoal).
     state.goal.time = setup.victory_time;
     state.goal.score = setup.victory_score;
@@ -350,6 +352,71 @@ void Begun(entt::registry& registry, entt::entity site) {
     });
 }
 
+// King of the Hill: the side with soldiers beside the monument holds it;
+// holding it for the years wins. Contested ground holds for nobody, and the
+// count starts again.
+bool Hill(entt::registry& registry, State& state, int32_t dt) {
+    if (state.hill_id < 0) return false;
+    entt::entity monument = entt::null;
+    Components::Vector2D centre{};
+    auto monuments = registry.view<const Components::Building, const Components::Identity,
+                                   const Components::Transform>();
+    for (auto e : monuments) {
+        if (monuments.get<const Components::Identity>(e).unit_id != state.hill_id) continue;
+        monument = e;
+        centre = monuments.get<const Components::Transform>(e).position;
+        break;
+    }
+    if (monument == entt::null) return false;
+
+    constexpr int32_t kHillYears = 300;
+    constexpr int64_t kHillRadiusSq = 8 * 8;
+    uint16_t nearby = 0;
+    auto units = registry.view<const Components::Identity, const Components::Owner,
+                               const Components::Transform, const Components::Health>();
+    for (auto e : units) {
+        const Core::PlayerId player = units.get<const Components::Owner>(e).player_id;
+        if (player == Core::PLAYER_GAIA || player >= Core::kMaxPlayers ||
+            state.outcome.Defeated(player)) {
+            continue;
+        }
+        if (registry.any_of<Components::Worker>(e)) continue;   // soldiers hold it, not villagers
+        const auto* rules = R::Unit(units.get<const Components::Identity>(e).unit_id);
+        if (rules == nullptr || R::IsBuilding(*rules) || !Combat::Alive(registry, e)) continue;
+        if (registry.any_of<Components::Garrisoned>(e)) continue;
+        const auto at = units.get<const Components::Transform>(e).position;
+        const int64_t dx = (at.x - centre.x).ToInt();
+        const int64_t dy = (at.y - centre.y).ToInt();
+        if (dx * dx + dy * dy > kHillRadiusSq) continue;
+        nearby |= static_cast<uint16_t>(1u << player);
+    }
+
+    Core::PlayerId holder = 0;
+    for (int p = 1; p < Core::kMaxPlayers; ++p) {
+        if (!((nearby >> p) & 1u)) continue;
+        holder = static_cast<Core::PlayerId>(p);
+        break;
+    }
+    if (holder != 0) {
+        for (int p = 1; p < Core::kMaxPlayers; ++p) {
+            if (!((nearby >> p) & 1u)) continue;
+            if (!OneSide(registry, holder, static_cast<Core::PlayerId>(p))) {
+                holder = 0;
+                break;
+            }
+        }
+    }
+    if (holder != state.hill_holder) {
+        state.hill_holder = holder;
+        state.hill_ms = kHillYears * kYearMs;
+    }
+    if (holder == 0) return false;
+    state.hill_ms -= dt;
+    if (state.hill_ms > 0) return false;
+    Win(registry, state, holder);
+    return true;
+}
+
 void Win(entt::registry& registry, Core::PlayerId player) {
     State* state = registry.ctx().find<State>();
     if (state == nullptr || state->outcome.over || player == Core::PLAYER_GAIA ||
@@ -371,6 +438,49 @@ void Update(entt::registry& registry, Physics::Grid& grid, int32_t dt_ms) {
             if (HasKing(registry, player)) continue;
             Out(registry, *state, player);
             Eliminate(registry, grid, player);
+        }
+    }
+
+    // The Conquerors' game types.
+    if (state->setup.king_of_the_hill) {
+        Hill(registry, *state, dt_ms);
+        return;
+    }
+    if (state->setup.wonder_race) {
+        // The first finished Wonder wins, at once.
+        const uint16_t holders = WonderHolders(registry, *state);
+        for (int p = 1; p < Core::kMaxPlayers; ++p) {
+            if (!((holders >> p) & 1u)) continue;
+            Win(registry, *state, static_cast<Core::PlayerId>(p));
+            return;
+        }
+    }
+    if (state->setup.defend_wonder) {
+        // Every player starts with a Wonder and is out without one; the last
+        // side still holding one wins.
+        const uint16_t holders = WonderHolders(registry, *state);
+        int left = 0;
+        Core::PlayerId last = 0;
+        for (int p = 1; p < Core::kMaxPlayers; ++p) {
+            if (!state->setup.players[p].active || state->outcome.Defeated(static_cast<Core::PlayerId>(p))) {
+                continue;
+            }
+            if (!((holders >> p) & 1u)) {
+                const auto player = static_cast<Core::PlayerId>(p);
+                Out(registry, *state, player);
+                Eliminate(registry, grid, player);
+                continue;
+            }
+            ++left;
+            last = static_cast<Core::PlayerId>(p);
+        }
+        if (left <= 1) {
+            if (left == 1) {
+                Win(registry, *state, last);
+            } else {
+                state->outcome.over = true;
+            }
+            return;
         }
     }
 

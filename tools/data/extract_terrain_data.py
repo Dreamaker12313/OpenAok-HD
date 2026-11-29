@@ -95,6 +95,14 @@ ENGINE_TERRAIN = {
     'Stone1':       24,   # Road
     'Stone2':       25,   # Road 2
     'Ice':          26,
+    # The Conquerors' grounds.
+    'Snow':         32,
+    'DirtSnow':     33,
+    'GrassSnow':    34,
+    'Jungle':       17,
+    'Bamboo':       18,
+    'PineForest':   19,
+    'SnowForest':   21,
 }
 
 # A terrain's vegetation is stored beside sparse decoration -- cacti dotted on
@@ -241,13 +249,29 @@ def read_gaia(dat, object_constants):
 def read_scripts(text):
     """The archive ids of the random map scripts.
 
-    random_map.def opens with a comment listing every .rms and the entry it
-    lives in.
+    The 1999 random_map.def opens with a comment listing every .rms and the
+    entry it lives in. The Conquerors' has no such list, so the scripts
+    themselves are read for their banner (``* ARENA *``).
     """
     out = {}
     for match in re.finditer(r'(\w+)\.rms\s+(\d+)', text):
         out[match.group(1).replace('_', ' ').title().replace(' ', '')] = \
             int(match.group(2))
+    if out:
+        return out
+    blob, entries = slp.read_drs(GAMEDATA_DRS)
+    banner = re.compile(rb'/\*\s*\*+\s*([A-Za-z][A-Za-z0-9 \'_-]*?)\s*\*+\s*\*/')
+    for file_id in sorted(entries):
+        if not 54200 <= file_id < 54300:
+            continue
+        offset, size = entries[file_id]
+        match = banner.search(blob[offset:offset + min(size, 256)])
+        if match is None:
+            continue
+        name = match.group(1).decode('latin1').strip()
+        if name.upper().startswith('RANDOM MAP'):
+            continue
+        out[''.join(ch for ch in name.title() if ch.isalpha())] = file_id
     return out
 
 

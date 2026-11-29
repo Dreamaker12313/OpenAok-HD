@@ -1,4 +1,5 @@
 #include "Simulation.h"
+#include <fstream>
 
 #include <algorithm>
 #include <iostream>
@@ -69,6 +70,10 @@ constexpr int kStartBearingY[kStartBearings] = { 1, 1, -1, -1};
 // own doorstep -- to this many.
 constexpr int kCastleRing = 7;
 constexpr int kCastleReach = 16;
+// Defend the Wonder: the Wonder stands further out than a Castle, so its
+// bigger footprint finds open ground.
+constexpr int kWonderRing = 8;
+constexpr int kWonderReach = 32;
 
 // How far out from the Town Center's wall a starting unit stands.
 const Core::Fixed32 kStartStandoff = Core::Fixed32(3) / Core::Fixed32(2);
@@ -141,6 +146,45 @@ void SpawnStartingUnits(entt::registry& registry, Physics::Grid& grid,
             Units::Spawn(registry, cfg.GetUnitIdByName(setup.regicide_king), player, at);
         }
     }
+
+    // Defend the Wonder: every player starts with a finished Wonder.
+    if (setup.defend_wonder) {
+        const int wonder = cfg.GetUnitIdByName("WNDR");
+        bool built = false;
+        for (int r = kWonderRing; r <= kWonderReach && !built; ++r) {
+            for (int dy = -r; dy <= r && !built; ++dy) {
+                for (int dx = -r; dx <= r && !built; ++dx) {
+                    if (std::abs(dx) != r && std::abs(dy) != r) continue;
+                    if (!Buildings::CanPlace(grid, wonder, cx + dx, cy + dy)) continue;
+                    Buildings::Place(registry, grid, wonder, player, cx + dx, cy + dy, true);
+                    built = true;
+                }
+            }
+        }
+    }
+}
+
+// King of the Hill: the monument on the map's middle, neutral, for the sides
+// to fight over. Placed before anything else, so a starting town never covers
+// it.
+void SpawnHill(entt::registry& registry, Physics::Grid& grid) {
+    const int unit_id = Core::ConfigManager::Get().GetUnitIdByName("KOH-FLAG");
+    if (unit_id < 0) return;
+    const int cx = grid.GetWidth() / 2;
+    const int cy = grid.GetHeight() / 2;
+    for (int r = 0; r <= 24; ++r) {
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (r > 0 && std::abs(dx) != r && std::abs(dy) != r) continue;
+                if (!Buildings::CanPlace(grid, unit_id, cx + dx, cy + dy)) continue;
+                if (Buildings::Place(registry, grid, unit_id, Core::PLAYER_GAIA,
+                                     cx + dx, cy + dy, true) != entt::null) {
+                    return;
+                }
+            }
+        }
+    }
+    std::cerr << "[Simulation] King of the Hill found no ground for the monument." << std::endl;
 }
 
 } // namespace
@@ -226,7 +270,18 @@ void Simulation::Init(const Core::GameSetup& game) {
     auto& archives = HAL::GraphicCache::Get();
     std::string script_text;
     const uint32_t script_id = cfg.RmsScriptId(setup.map_script);
+    bool from_script = false;
     if (script_id != 0 && archives.ReadGameDataText(script_id, script_text)) {
+        from_script = true;
+    } else {
+        // The HD data ships its extra scripts loose beside the game data.
+        std::ifstream loose("../assets/original/random-map-scripts/" + setup.map_script + ".rms");
+        if (loose) {
+            script_text.assign(std::istreambuf_iterator<char>(loose), std::istreambuf_iterator<char>());
+            from_script = !script_text.empty();
+        }
+    }
+    if (from_script) {
         const Core::RMSScript script = Core::RMSParser::Parse(
             script_text, setup.seed,
             [](uint32_t file_id, std::string& out) {
@@ -241,6 +296,7 @@ void Simulation::Init(const Core::GameSetup& game) {
         player_starts = Core::MapGenerator::GenerateProcedural(
             grid, registry, setup.seed, map_cfg);
     }
+    if (setup.king_of_the_hill) SpawnHill(registry, grid);
 
     Vision::Setup(registry, grid.GetWidth(), grid.GetHeight(), setup.reveal);
     // Whose gates open for whom: to begin with, each player's team-mates.

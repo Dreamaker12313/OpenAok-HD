@@ -175,6 +175,11 @@ struct HealCommand {
 
 // A relic errand: fetch the relic `target`, or put the relic carried in the
 // monastery `target`.
+struct DropRelicCommand {
+    entt::entity unit;
+    PlayerId player;
+};
+
 struct RelicCommand {
     entt::entity unit;
     entt::entity target;
@@ -378,6 +383,7 @@ using Command = std::variant<MoveCommand, GatherCommand, AttackCommand,
                              FormationMoveCommand, StanceCommand, StopCommand,
                              GarrisonCommand, UngarrisonCommand, TownBellCommand,
                              PatrolCommand, GuardCommand, FollowCommand, HealCommand,
+                             DropRelicCommand,
                              RelicCommand, UnloadCommand, ResignCommand,
                              MarketCommand, TradeCommand, TributeCommand,
                              DiplomacyCommand, AlliedVictoryCommand, ChatCommand,
